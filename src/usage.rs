@@ -19,6 +19,8 @@ pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Google Code Assist, the backend Antigravity and Gemini CLI share. The
 /// method name is appended, e.g. `:retrieveUserQuota`.
 pub const CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+/// The billing summary Grok's `/usage` shows.
+pub const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const TIMEOUT_SECS: u64 = 15;
 
 /// One rolling limit, such as "5 hours" or "a week".
@@ -82,7 +84,8 @@ pub struct AccountReport {
 enum Query {
     Codex { token: String, account_id: Option<String> },
     Claude { token: String, plan: Option<String> },
-    Antigravity { token: String },
+    CodeAssist { token: String },
+    Grok { token: String },
     Done(AccountUsage),
 }
 
@@ -106,19 +109,21 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
     let codex_url = ctx.var("AIOM_CODEX_USAGE_URL").unwrap_or(CODEX_USAGE_URL).to_string();
     let claude_url = ctx.var("AIOM_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_USAGE_URL).to_string();
     let code_assist_url = ctx.var("AIOM_CODE_ASSIST_URL").unwrap_or(CODE_ASSIST_URL).to_string();
+    let grok_url = ctx.var("AIOM_GROK_BILLING_URL").unwrap_or(GROK_BILLING_URL).to_string();
     let results: Vec<AccountUsage> = std::thread::scope(|scope| {
         let handles: Vec<_> = queries
             .into_iter()
             .map(|query| {
                 let (codex_url, claude_url) = (codex_url.clone(), claude_url.clone());
-                let code_assist_url = code_assist_url.clone();
+                let (code_assist_url, grok_url) = (code_assist_url.clone(), grok_url.clone());
                 scope.spawn(move || match query {
                     Query::Done(result) => result,
                     Query::Codex { token, account_id } => {
                         codex(&codex_url, &token, account_id.as_deref())
                     }
                     Query::Claude { token, plan } => claude(&claude_url, &token, plan),
-                    Query::Antigravity { token } => antigravity(&code_assist_url, &token),
+                    Query::CodeAssist { token } => code_assist(&code_assist_url, &token),
+                    Query::Grok { token } => grok(&grok_url, &token),
                 })
             })
             .collect();
@@ -210,6 +215,116 @@ fn prepare(
                 Err(err) => failed(format!("{err:#}")),
             }
         }
+        UsageApi::GeminiCli { artifacts } => {
+            let present = artifacts.iter().filter(|id| p.artifacts.iter().any(|a| &a.id == *id));
+            for artifact in present {
+                match load(artifact) {
+                    Ok(Some(data)) => return gemini_cli_query(&data, now),
+                    Ok(None) => {}
+                    Err(err) => return failed(format!("{err:#}")),
+                }
+            }
+            no_login()
+        }
+        UsageApi::Grok { artifact } => match load(artifact) {
+            Ok(Some(data)) => grok_query(&data, now),
+            Ok(None) => no_login(),
+            Err(err) => failed(format!("{err:#}")),
+        },
+    }
+}
+
+/// Gemini CLI's login: `oauth_creds.json` (`access_token`, `expiry_date`
+/// in ms) or its keychain copy (`token.accessToken`, `token.expiresAt`).
+/// Like Antigravity, only an unexpired token is used; the CLI refreshes it
+/// and writes it back while it runs.
+fn gemini_cli_query(creds: &[u8], now: u64) -> Query {
+    let Some(json) = std::str::from_utf8(creds)
+        .ok()
+        .and_then(crate::provider::keychain_text)
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return failed("the saved Gemini login is not valid JSON");
+    };
+    let token = ["/access_token", "/token/accessToken", "/token/access_token"]
+        .iter()
+        .find_map(|p| json.pointer(p).and_then(Value::as_str).filter(|t| !t.is_empty()));
+    let Some(token) = token else {
+        return Query::Done(AccountUsage::Unavailable {
+            reason: "not a Google account login (API key logins have no usage limits to show)".into(),
+        });
+    };
+    let expiry_ms = ["/expiry_date", "/token/expiresAt", "/token/expiry_date"]
+        .iter()
+        .find_map(|p| json.pointer(p).and_then(Value::as_u64));
+    if expiry_ms.is_some_and(|ms| ms <= now * 1000) {
+        return Query::Done(AccountUsage::Expired);
+    }
+    Query::CodeAssist { token: token.to_string() }
+}
+
+/// Grok's `auth.json`: `{"<issuer>::<client>": {"key": …, "expires_at": …}}`.
+fn grok_query(auth: &[u8], now: u64) -> Query {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(auth) else {
+        return failed("the saved Grok login is not valid JSON");
+    };
+    let Some(entry) = root.values().find(|v| v["key"].as_str().is_some_and(|k| !k.is_empty())) else {
+        return no_login();
+    };
+    if entry["expires_at"].as_str().and_then(util::parse_utc).is_some_and(|exp| exp <= now) {
+        return Query::Done(AccountUsage::Expired);
+    }
+    Query::Grok { token: entry["key"].as_str().unwrap_or_default().to_string() }
+}
+
+fn grok(url: &str, token: &str) -> AccountUsage {
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("x-grok-client-mode", "cli"),
+        ("Accept", "application/json"),
+        ("User-Agent", "aiom"),
+    ];
+    match util::http_get(url, &headers, TIMEOUT_SECS) {
+        Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
+            Ok(json) => AccountUsage::Ok { usage: parse_grok(&json) },
+            Err(_) => AccountUsage::Failed { error: "the usage service answered with something other than JSON".into() },
+        },
+        Ok((401, _)) => AccountUsage::Expired,
+        Ok((code, body)) => AccountUsage::Failed { error: service_error(code, &body) },
+        Err(err) => AccountUsage::Failed { error: format!("{err:#}") },
+    }
+}
+
+/// Grok reports its billing period and pay-as-you-go spending, not how much
+/// of the subscription's own allowance is used. The period becomes a window
+/// with no percentage unless an on-demand cap is set, in which case it shows
+/// how much of that cap is spent.
+pub fn parse_grok(json: &Value) -> Usage {
+    let config = &json["config"];
+    let period = &config["currentPeriod"];
+    let start = period["start"].as_str().and_then(util::parse_utc);
+    let end = period["end"].as_str().and_then(util::parse_utc);
+    let minutes = match (start, end) {
+        (Some(s), Some(e)) if e > s => (e - s) / 60,
+        _ => 10_080,
+    };
+    let cap = config["onDemandCap"]["val"].as_f64().unwrap_or(0.0);
+    let used = config["onDemandUsed"]["val"].as_f64().unwrap_or(0.0);
+    let mut windows = Vec::new();
+    if cap > 0.0 {
+        windows.push(Window {
+            minutes,
+            used_percent: (used / cap * 100.0).clamp(0.0, 100.0),
+            resets_at: end,
+            scope: Some("on-demand".into()),
+        });
+    }
+    Usage {
+        plan: None,
+        limit_reached: cap > 0.0 && used >= cap,
+        windows,
+        reset_vouchers: None,
     }
 }
 
@@ -236,7 +351,41 @@ fn antigravity_query(keychain_value: &[u8], now: u64) -> Query {
     if expired {
         return Query::Done(AccountUsage::Expired);
     }
-    Query::Antigravity { token: token.to_string() }
+    Query::CodeAssist { token: token.to_string() }
+}
+
+/// The client description Gemini CLI sends with `loadCodeAssist`.
+fn load_code_assist_body() -> String {
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "DARWIN_ARM64",
+        ("macos", "x86_64") => "DARWIN_AMD64",
+        ("linux", "x86_64") => "LINUX_AMD64",
+        ("linux", "aarch64") => "LINUX_ARM64",
+        ("windows", "x86_64") => "WINDOWS_AMD64",
+        _ => "PLATFORM_UNSPECIFIED",
+    };
+    serde_json::json!({
+        "metadata": {"ideName": "IDE_UNSPECIFIED", "pluginType": "GEMINI", "platform": platform}
+    })
+    .to_string()
+}
+
+/// "HTTP 403: <the service's own message>", the message shortened.
+fn service_error(code: u16, body: &[u8]) -> String {
+    let message = serde_json::from_slice::<Value>(body).ok().and_then(|j| {
+        j.pointer("/error/message")
+            .or_else(|| j.get("message"))
+            .or_else(|| j.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    match message {
+        Some(m) => {
+            let m: String = m.chars().take(160).collect();
+            format!("the usage service answered HTTP {code}: {m}")
+        }
+        None => format!("the usage service answered HTTP {code}"),
+    }
 }
 
 /// Pretty name for a Code Assist model id, e.g. `gemini-3-pro` -> `Gemini 3 Pro`.
@@ -255,7 +404,7 @@ fn model_label(id: &str) -> String {
         .join(" ")
 }
 
-fn antigravity(base_url: &str, token: &str) -> AccountUsage {
+fn code_assist(base_url: &str, token: &str) -> AccountUsage {
     let auth = format!("Bearer {token}");
     let headers = [
         ("Authorization", auth.as_str()),
@@ -263,35 +412,55 @@ fn antigravity(base_url: &str, token: &str) -> AccountUsage {
         ("Accept", "application/json"),
         ("User-Agent", "aiom"),
     ];
-    // First find the user's project, which the quota call needs.
-    let project = match util::http_post(
+    // First find the user's project (the quota call needs it) and tier.
+    let loaded = match util::http_post(
         &format!("{base_url}:loadCodeAssist"),
         &headers,
-        r#"{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#,
+        &load_code_assist_body(),
         TIMEOUT_SECS,
     ) {
-        Ok((200, body)) => serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|j| match j.get("cloudaicompanionProject") {
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(Value::Object(o)) => o.get("id").and_then(Value::as_str).map(str::to_string),
-                _ => None,
-            }),
+        Ok((200, body)) => serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
         Ok((401, _)) => return AccountUsage::Expired,
-        Ok((code, _)) => return AccountUsage::Failed { error: format!("the usage service answered HTTP {code}") },
+        Ok((code, body)) => {
+            return AccountUsage::Failed { error: format!("finding the project: {}", service_error(code, &body)) }
+        }
         Err(err) => return AccountUsage::Failed { error: format!("{err:#}") },
     };
+    let project = match loaded.get("cloudaicompanionProject") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(o)) => o.get("id").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    };
+    let tier = loaded
+        .pointer("/currentTier/name")
+        .or_else(|| loaded.pointer("/currentTier/id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // Not on any tier: Google says why (for example, Gemini CLI's free tier
+    // for individuals has moved to Antigravity). There is no quota to ask.
+    if tier.is_none() && project.is_none() {
+        if let Some(reason) = loaded
+            .pointer("/ineligibleTiers/0/reasonMessage")
+            .and_then(Value::as_str)
+        {
+            return AccountUsage::Unavailable { reason: reason.to_string() };
+        }
+    }
     let body = match &project {
         Some(id) => format!("{{\"project\":{}}}", serde_json::Value::String(id.clone())),
         None => "{}".into(),
     };
     match util::http_post(&format!("{base_url}:retrieveUserQuota"), &headers, &body, TIMEOUT_SECS) {
         Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
-            Ok(json) => AccountUsage::Ok { usage: parse_antigravity(&json) },
+            Ok(json) => {
+                let mut usage = parse_antigravity(&json);
+                usage.plan = tier;
+                AccountUsage::Ok { usage }
+            }
             Err(_) => AccountUsage::Failed { error: "the usage service answered with something other than JSON".into() },
         },
         Ok((401, _)) => AccountUsage::Expired,
-        Ok((code, _)) => AccountUsage::Failed { error: format!("the usage service answered HTTP {code}") },
+        Ok((code, body)) => AccountUsage::Failed { error: service_error(code, &body) },
         Err(err) => AccountUsage::Failed { error: format!("{err:#}") },
     }
 }

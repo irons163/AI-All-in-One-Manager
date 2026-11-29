@@ -259,7 +259,8 @@ function drawUsage(p, a) {
     const reset = w.resets_at
       ? `<span class="reset" title="${esc(when(w.resets_at))}">${esc(timeUntil(w.resets_at))}重置</span>`
       : '';
-    const name = (windowName(w.minutes) + (w.scope ? ` ${w.scope}` : '')).trim();
+    const scope = w.scope === 'on-demand' ? '按量付費' : w.scope;
+    const name = (windowName(w.minutes) + (scope ? ` ${scope}` : '')).trim();
     return `
       <div class="limit">
         <span class="label">${esc(name)}</span>
@@ -285,7 +286,10 @@ function drawUsage(p, a) {
     vouchers = `<span class="chip ${kind}" title="${esc(how + (list ? `\n${list}` : ''))}">重置券 ${v.available} 張${first}${usable}</span>`;
   }
   const chips = plan || out || vouchers ? `<div class="chips">${plan}${out}${vouchers}</div>` : '';
-  return `<div class="usage">${chips}${windows || '<span class="muted">沒有回報額度限制</span>'}</div>`;
+  const none = p.id === 'grok'
+    ? 'Grok 只回報按量付費的用量，不提供 SuperGrok 方案額度；目前沒有設定按量付費上限。'
+    : '沒有回報額度限制';
+  return `<div class="usage">${chips}${windows || `<span class="muted">${esc(none)}</span>`}</div>`;
 }
 
 function usageHeader(p) {

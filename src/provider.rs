@@ -61,6 +61,11 @@ pub enum UsageApi {
     /// Google Code Assist usage (Antigravity), with the token in the
     /// keychain artifact `artifact`.
     Antigravity { artifact: String },
+    /// Google Code Assist usage (Gemini CLI), with the token in the first
+    /// of `artifacts` present (keychain or `oauth_creds.json`).
+    GeminiCli { artifacts: Vec<String> },
+    /// Grok's billing summary, with the token in `auth.json` (`artifact`).
+    Grok { artifact: String },
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +102,9 @@ pub enum IdentitySource {
         id_path: PathBuf,
         id_key: String,
     },
+    /// A string at `key` inside the first object-valued entry of a JSON
+    /// file whose top-level keys vary (Grok keys its login by issuer).
+    JsonAnyChild { path: PathBuf, key: String },
     /// A string at a dotted key of JSON kept in a keychain item. Values that
     /// go-keyring wrote as `go-keyring-base64:…` are decoded first.
     KeychainJson {
@@ -118,6 +126,13 @@ pub fn keychain_text(raw: &str) -> Option<String> {
 impl IdentitySource {
     fn resolve(&self, ctx: &Ctx) -> Option<String> {
         let (path, key) = match self {
+            IdentitySource::JsonAnyChild { path, key } => {
+                let root: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+                return root.as_object()?.values().find_map(|child| {
+                    let value = json_get(child, key)?.as_str()?.trim();
+                    (!value.is_empty()).then(|| value.to_string())
+                });
+            }
             IdentitySource::KeychainJson {
                 service,
                 account,
@@ -151,7 +166,9 @@ impl IdentitySource {
             IdentitySource::JsonString { .. } => Some(value.to_string()),
             IdentitySource::JwtClaim { claim, .. } => jwt_claim(value, claim),
             IdentitySource::Present { label, .. } => Some(label.clone()),
-            IdentitySource::CachedEmail { .. } | IdentitySource::KeychainJson { .. } => {
+            IdentitySource::CachedEmail { .. }
+            | IdentitySource::KeychainJson { .. }
+            | IdentitySource::JsonAnyChild { .. } => {
                 unreachable!("returned above")
             }
         }
@@ -594,7 +611,9 @@ fn gemini(ctx: &Ctx) -> Provider {
         artifacts,
         identity: vec![json_string(&accounts, "active")],
         label: Vec::new(),
-        usage: None,
+        usage: Some(UsageApi::GeminiCli {
+            artifacts: vec!["keychain-oauth".into(), "oauth_creds.json".into()],
+        }),
         builtin: true,
     }
 }
@@ -608,10 +627,16 @@ fn grok(ctx: &Ctx) -> Provider {
         name: "Grok CLI".into(),
         binary: Some("grok".into()),
         login: command(&["grok", "login"]),
-        install: None,
+        install: Some("curl -fsSL https://x.ai/cli/install.sh | bash".into()),
         app: None,
         artifacts: vec![Artifact::file("auth.json", auth.clone(), true)],
         identity: vec![
+            // Current builds key the login by issuer and client:
+            // {"https://auth.x.ai::<client>": {"email": …, "key": …}}.
+            IdentitySource::JsonAnyChild {
+                path: auth.clone(),
+                key: "email".into(),
+            },
             json_string(&auth, "email"),
             json_string(&auth, "user.email"),
             json_string(&auth, "account.email"),
@@ -619,7 +644,9 @@ fn grok(ctx: &Ctx) -> Provider {
             jwt(&auth, "tokens.id_token", "email"),
         ],
         label: Vec::new(),
-        usage: None,
+        usage: Some(UsageApi::Grok {
+            artifact: "auth.json".into(),
+        }),
         builtin: true,
     }
 }

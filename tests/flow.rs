@@ -839,7 +839,7 @@ fn usage_uses_the_freshest_login_of_each_account() {
     // Looking up usage never changes a saved login.
     assert_eq!(read(&codex_auth(home))["tokens"]["access_token"], "b2");
 
-    assert!(usage::accounts(&ctx, &get(&ctx, "gemini")).unwrap().is_none());
+    assert!(usage::accounts(&ctx, &get(&ctx, "opencode")).unwrap().is_none());
 }
 
 #[test]
@@ -983,6 +983,10 @@ fn antigravity_without_keychain_access_manages_nothing() {
 /// A fake Google Code Assist server: answers loadCodeAssist then
 /// retrieveUserQuota, and records the bearer tokens it saw.
 fn code_assist_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    code_assist_server_with(requests, json!({"cloudaicompanionProject": "proj-123"}))
+}
+
+fn code_assist_server_with(requests: usize, load: Value) -> (String, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1internal", listener.local_addr().unwrap());
@@ -1011,7 +1015,7 @@ fn code_assist_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<S
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
             let json = if path.ends_with(":loadCodeAssist") {
-                json!({"cloudaicompanionProject": "proj-123"})
+                load.clone()
             } else {
                 json!({"buckets": [
                     {"modelId": "gemini-3-pro", "remainingFraction": 0.8, "resetTime": "2026-12-01T00:00:00Z"},
@@ -1079,4 +1083,155 @@ fn antigravity_usage_skips_an_expired_keychain_token() {
     // No server: an expired token must not make any network call.
     let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
     assert!(matches!(reports[0].usage, AccountUsage::Expired));
+}
+
+// ---- Gemini CLI and Grok usage ----------------------------------------------
+
+fn gemini_login(home: &Path, email: &str, token: &str, expiry_ms: u64) {
+    write(
+        &home.join(".gemini/oauth_creds.json"),
+        &json!({"access_token": token, "refresh_token": "r", "token_type": "Bearer", "expiry_date": expiry_ms}),
+    );
+    write(&home.join(".gemini/google_accounts.json"), &json!({"active": email, "old": []}));
+}
+
+#[test]
+fn gemini_cli_usage_reads_a_live_token() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let (base, server) = code_assist_server_with(
+        2,
+        json!({"cloudaicompanionProject": "proj-9", "currentTier": {"id": "standard-tier", "name": "Gemini Code Assist"}}),
+    );
+    ctx.set_var("AIOM_CODE_ASSIST_URL", &base);
+    let gemini = get(&ctx, "gemini");
+    gemini_login(dir.path(), "me@gmail.com", "gem-token", (aiom::util::now_secs() + 3600) * 1000);
+    ops::save(&ctx, &gemini, "me", false, None).unwrap();
+
+    let reports = usage::accounts(&ctx, &gemini).unwrap().unwrap();
+    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
+    assert_eq!(
+        server.join().unwrap(),
+        ["/v1internal:loadCodeAssist gem-token", "/v1internal:retrieveUserQuota gem-token"]
+    );
+    assert_eq!(usage.plan.as_deref(), Some("Gemini Code Assist"));
+    assert_eq!(usage.windows.len(), 2);
+}
+
+#[test]
+fn gemini_cli_usage_explains_an_unsupported_client() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let (base, server) = code_assist_server_with(
+        1,
+        json!({"ineligibleTiers": [{"reasonCode": "UNSUPPORTED_CLIENT", "reasonMessage": "Please migrate to Antigravity."}]}),
+    );
+    ctx.set_var("AIOM_CODE_ASSIST_URL", &base);
+    let gemini = get(&ctx, "gemini");
+    gemini_login(dir.path(), "me@gmail.com", "gem-token", (aiom::util::now_secs() + 3600) * 1000);
+    ops::save(&ctx, &gemini, "me", false, None).unwrap();
+
+    let reports = usage::accounts(&ctx, &gemini).unwrap().unwrap();
+    assert_eq!(
+        reports[0].usage,
+        AccountUsage::Unavailable { reason: "Please migrate to Antigravity.".into() }
+    );
+    // The quota is not asked for once Google says there is no tier.
+    assert_eq!(server.join().unwrap(), ["/v1internal:loadCodeAssist gem-token"]);
+}
+
+#[test]
+fn gemini_cli_usage_skips_an_expired_token() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, ctx) = setup(false);
+    let gemini = get(&ctx, "gemini");
+    gemini_login(dir.path(), "me@gmail.com", "old", 1_000);
+    ops::save(&ctx, &gemini, "me", false, None).unwrap();
+    let reports = usage::accounts(&ctx, &gemini).unwrap().unwrap();
+    assert_eq!(reports[0].usage, AccountUsage::Expired);
+}
+
+fn grok_login(home: &Path, email: &str, key: &str, expires_at: &str) {
+    write(
+        &home.join(".grok/auth.json"),
+        &json!({"https://auth.x.ai::client-1": {
+            "key": key, "auth_mode": "oidc", "email": email, "refresh_token": "r", "expires_at": expires_at
+        }}),
+    );
+}
+
+/// A fake Grok billing endpoint: answers `requests` GETs, records tokens.
+fn grok_server(requests: usize, body: Value) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/billing?format=credits", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(requests) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut token = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("authorization: bearer ") {
+                    token = v.trim().to_string();
+                }
+            }
+            let text = body.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .unwrap();
+            seen.push(token);
+        }
+        seen
+    });
+    (url, handle)
+}
+
+#[test]
+fn grok_identity_and_usage_come_from_the_keyed_login() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let grok = get(&ctx, "grok");
+    grok_login(dir.path(), "me@x.io", "grok-key", "2099-01-01T00:00:00.5Z");
+    assert_eq!(grok.live_identity(&ctx).as_deref(), Some("me@x.io"));
+    ops::adopt(&ctx, &grok).unwrap().unwrap();
+
+    let (url, server) = grok_server(1, json!({"config": {
+        "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-28T00:00:00+00:00", "end": "2026-12-05T00:00:00+00:00"},
+        "onDemandCap": {"val": 2000}, "onDemandUsed": {"val": 500}, "prepaidBalance": {"val": 0}
+    }}));
+    ctx.set_var("AIOM_GROK_BILLING_URL", &url);
+    let reports = usage::accounts(&ctx, &grok).unwrap().unwrap();
+    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
+    assert_eq!(server.join().unwrap(), ["grok-key"]);
+    assert_eq!(usage.windows.len(), 1);
+    assert_eq!(usage.windows[0].used_percent, 25.0);
+    assert_eq!(usage.windows[0].minutes, 10_080);
+    assert_eq!(usage.windows[0].scope.as_deref(), Some("on-demand"));
+    assert!(!usage.limit_reached);
+}
+
+#[test]
+fn grok_usage_without_an_on_demand_cap_reports_no_limit() {
+    use aiom::usage::parse_grok;
+    let usage = parse_grok(&json!({"config": {"onDemandCap": {"val": 0}, "onDemandUsed": {"val": 0}}}));
+    assert!(usage.windows.is_empty() && !usage.limit_reached);
+}
+
+#[test]
+fn grok_usage_skips_an_expired_login() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, ctx) = setup(false);
+    let grok = get(&ctx, "grok");
+    grok_login(dir.path(), "me@x.io", "old", "2000-01-01T00:00:00Z");
+    ops::adopt(&ctx, &grok).unwrap().unwrap();
+    let reports = usage::accounts(&ctx, &grok).unwrap().unwrap();
+    assert_eq!(reports[0].usage, AccountUsage::Expired);
 }

@@ -191,7 +191,7 @@ jwt_claim = "email"          # 省略 jwt_claim 則直接取該欄位的字串
 
 ## 使用額度
 
-AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code** 與 **Antigravity**。
+AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Gemini CLI** 與 **Grok CLI**。
 
 **Codex**：5 小時與每週額度——已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**、各自何時到期（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
 
@@ -200,7 +200,11 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 - 視窗：打開「Codex」或「Claude Desktop」頁就會自動查詢，結果保留 5 分鐘；按「已儲存的帳號」右邊的「更新額度」可立即重新查詢。
 **Antigravity**：每個模型各自的剩餘額度與重置時間。它的 Google 登入存在鑰匙圈，access token 大約一小時過期，而 Antigravity 只在記憶體裡更新、用過才寫回鑰匙圈。AIOM **只在存檔的 token 還沒過期時才查**，不會自己去換新的 token；過期時會顯示「打開 Antigravity 更新登入後就能查」。所以要看得到數字，通常得先在 Antigravity 裡用過一次。查詢向 Google 的 `https://cloudcode-pa.googleapis.com/v1internal`（和 Gemini CLI 相同的後端）。
 
-- 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`。
+**Gemini CLI**：和 Antigravity 同一個 Google 後端，顯示每個模型的剩餘額度與方案；同樣**只在 `oauth_creds.json` 的 token 還沒過期時才查**（Gemini CLI 執行時會更新並寫回）。注意：Google 已停止讓個人帳號透過 Gemini CLI 使用免費方案，這類帳號會直接顯示 Google 的說明（請改用 Antigravity），沒有額度可查。
+
+**Grok CLI**：顯示 Grok `/usage` 的資料，向 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` 查詢。Grok 只回報每週計費週期與按量付費的用量，**不提供 SuperGrok 方案本身用了多少**；有設按量付費上限時顯示已用幾 %，沒設則顯示沒有額度限制。同樣只在登入還沒過期時查（Grok 的登入約 7 天）。
+
+- 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`、`aiom usage gemini`、`aiom usage grok`。
 
 ```text
 codex (Codex)
@@ -214,7 +218,7 @@ Codex 的做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號�
 - **只讀**：使用中的帳號用目前的登入（最新），其他帳號用存檔；只在記憶體裡讀取，不會刷新或改寫任何憑證。
 - 每個帳號的憑證只送到該服務自己的伺服器（OpenAI 或 Anthropic），經由 `curl` 的標準輸入傳遞，不會出現在指令列上；解密 Claude Desktop 存檔的金鑰只在記憶體中使用。
 - 存檔的登入過期（Codex 的登入約 10 天）或已在別處登出時，會顯示「已過期」。切換到那個帳號用一次，Codex 或 Claude 就會更新登入。
-- 這些都不是 OpenAI、Anthropic、Google 公開文件中的 API，日後可能變動。
+- 這些都不是 OpenAI、Anthropic、Google、xAI 公開文件中的 API，日後可能變動。
 
 ## 運作方式與安全性
 
