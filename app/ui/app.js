@@ -115,8 +115,16 @@ function showIdentity(identity, label) {
   return identity.includes('@') ? identity : `帳號 ID ${identity.slice(0, 8)}…`;
 }
 
+// The email of the provider's active account, or its name when there is
+// no email (an API key login, or an app whose email could not be read).
+function activeName(p) {
+  const account = p.accounts.find((a) => a.name === p.active);
+  const shown = account ? showIdentity(account.identity, account.label) : '';
+  return shown.includes('@') ? shown : p.active;
+}
+
 function providerSummary(p) {
-  if (p.logged_in && p.active && p.matches_active) return { dot: 'ok', text: p.active };
+  if (p.logged_in && p.active && p.matches_active) return { dot: 'ok', text: activeName(p), title: p.active };
   if (p.logged_in && p.active) return { dot: 'warn', text: '登入與帳號不一致' };
   if (p.logged_in) return { dot: 'warn', text: '已登入，尚未儲存' };
   if (p.accounts.length) return { dot: '', text: '未登入' };
@@ -131,7 +139,7 @@ function drawSidebar() {
       <button type="button" class="provider" data-provider="${esc(p.id)}"
         aria-current="${selected && selected.id === p.id}">
         <span class="dot ${summary.dot}"></span>
-        <span class="label"><b>${esc(p.name)}</b><span>${esc(summary.text)}</span></span>
+        <span class="label"><b>${esc(p.name)}</b><span title="${esc(summary.title || summary.text)}">${esc(summary.text)}</span></span>
         <span class="count" title="已儲存的帳號數">${p.accounts.length}</span>
       </button>`;
   }).join('');
