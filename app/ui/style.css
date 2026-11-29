@@ -666,7 +666,7 @@ button.small {
 
 .usage .limit {
   display: grid;
-  grid-template-columns: 3.6em 84px 3.2em minmax(0, auto);
+  grid-template-columns: 5.2em 84px 3.2em minmax(0, auto);
   align-items: center;
   justify-content: start;
   gap: 8px;

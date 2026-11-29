@@ -737,11 +737,14 @@ fn usage_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>
         for stream in listener.incoming().take(requests) {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut token, mut account) = (String::new(), String::new());
+            let (mut token, mut account, mut path) = (String::new(), String::new(), String::new());
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                     break;
+                }
+                if let Some(rest) = line.strip_prefix("GET ") {
+                    path = rest.split(' ').next().unwrap_or_default().to_string();
                 }
                 let lower = line.to_ascii_lowercase();
                 if let Some(v) = lower.strip_prefix("authorization: bearer ") {
@@ -750,14 +753,29 @@ fn usage_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>
                 if let Some(v) = lower.strip_prefix("chatgpt-account-id: ") {
                     account = v.trim().to_string();
                 }
+                if let Some(v) = lower.strip_prefix("anthropic-beta: ") {
+                    account = format!("beta={}", v.trim());
+                }
             }
-            let (status, body) = match token.as_str() {
+            let (status, body) = if path.ends_with("/rate-limit-reset-credits") {
+                ("200 OK", json!({"credits": [
+                    {"status": "available", "expires_at": "2026-12-12T21:49:57.693151Z"},
+                    {"status": "available", "expires_at": "2026-11-30T20:19:03.889859Z"},
+                    {"status": "redeemed", "expires_at": "2026-11-20T00:00:00Z"}
+                ], "available_count": 2}))
+            } else {
+                match token.as_str() {
                 "a1" => ("200 OK", json!({"plan_type": "plus", "rate_limit": {"limit_reached": false,
                     "primary_window": {"used_percent": 25, "limit_window_seconds": 18000, "reset_at": 5000}}})),
+                "claude-t" => ("200 OK", json!({
+                    "five_hour": {"utilization": 52.0, "resets_at": "2026-11-22T17:20:00.44+00:00"},
+                    "seven_day": {"utilization": 36.0, "resets_at": "2026-11-22T16:00:00Z"},
+                    "seven_day_opus": null})),
                 "b2" => ("200 OK", json!({"plan_type": "pro", "rate_limit": {"limit_reached": true,
                     "secondary_window": {"used_percent": 100, "limit_window_seconds": 604800, "reset_at": 9000}},
                     "rate_limit_reset_credits": {"available_count": 2, "applicable_available_count": 1}})),
                 _ => ("401 Unauthorized", json!({"error": "bad token"})),
+                }
             };
             let body = body.to_string();
             write!(
@@ -766,7 +784,7 @@ fn usage_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>
                 body.len()
             )
             .unwrap();
-            seen.push(format!("{token}/{account}"));
+            seen.push(format!("{path} {token}/{account}"));
         }
         seen.sort();
         seen
@@ -780,7 +798,7 @@ fn usage_uses_the_freshest_login_of_each_account() {
     let (dir, mut ctx) = setup(false);
     let home = dir.path();
     let codex = get(&ctx, "codex");
-    let (url, server) = usage_server(3);
+    let (url, server) = usage_server(4);
     ctx.set_var("AIOM_CODEX_USAGE_URL", &url);
 
     codex_login(home, "a@x.io", "a1");
@@ -796,7 +814,10 @@ fn usage_uses_the_freshest_login_of_each_account() {
     );
 
     let reports = usage::accounts(&ctx, &codex).unwrap().unwrap();
-    assert_eq!(server.join().unwrap(), ["a1/", "b2/acct-b", "c-revoked/"]);
+    assert_eq!(
+        server.join().unwrap(),
+        ["/backend-api/wham/rate-limit-reset-credits b2/acct-b", "/backend-api/wham/usage a1/", "/backend-api/wham/usage b2/acct-b", "/backend-api/wham/usage c-revoked/"]
+    );
     let by_name = |name: &str| reports.iter().find(|r| r.name == name).unwrap();
 
     let AccountUsage::Ok { usage: a } = &by_name("a").usage else { panic!("a: {:?}", by_name("a")) };
@@ -808,7 +829,9 @@ fn usage_uses_the_freshest_login_of_each_account() {
     assert!(by_name("b").active);
     let AccountUsage::Ok { usage: b } = &by_name("b").usage else { panic!("b: {:?}", by_name("b")) };
     assert!(b.limit_reached);
-    assert_eq!(b.reset_vouchers.map(|v| (v.available, v.usable_now)), Some((2, 1)));
+    let v = b.reset_vouchers.as_ref().unwrap();
+    assert_eq!((v.available, v.usable_now), (2, 1));
+    assert_eq!(v.expires, [1_796_069_943, 1_797_112_197], "read from the voucher list");
     assert_eq!(a.reset_vouchers, None);
     assert_eq!(b.windows[0].minutes, 10_080);
 
@@ -817,4 +840,243 @@ fn usage_uses_the_freshest_login_of_each_account() {
     assert_eq!(read(&codex_auth(home))["tokens"]["access_token"], "b2");
 
     assert!(usage::accounts(&ctx, &get(&ctx, "gemini")).unwrap().is_none());
+}
+
+#[test]
+fn claude_code_usage_reads_the_saved_credentials() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    let (url, server) = usage_server(1);
+    ctx.set_var("AIOM_CLAUDE_USAGE_URL", &url);
+
+    let far = (aiom::util::now_secs() + 3600) * 1000;
+    write(
+        &home.join(".claude/.credentials.json"),
+        &json!({"claudeAiOauth": {"accessToken": "claude-t", "expiresAt": far, "subscriptionType": "max"}}),
+    );
+    write(&home.join(".claude.json"), &json!({"oauthAccount": {"emailAddress": "me@x.io"}}));
+    ops::save(&ctx, &claude, "me", false, None).unwrap();
+    // Logged in elsewhere since: the saved account must be asked with its
+    // own, saved token, not the live one.
+    write(
+        &home.join(".claude/.credentials.json"),
+        &json!({"claudeAiOauth": {"accessToken": "someone-else", "expiresAt": far}}),
+    );
+    write(&home.join(".claude.json"), &json!({"oauthAccount": {"emailAddress": "other@x.io"}}));
+
+    let reports = usage::accounts(&ctx, &claude).unwrap().unwrap();
+    // Checked before waiting for the server, which waits for a request.
+    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
+    assert_eq!(
+        server.join().unwrap(),
+        ["/backend-api/wham/usage claude-t/beta=oauth-2025-04-20"]
+    );
+    assert_eq!(usage.plan.as_deref(), Some("max"));
+    assert_eq!(usage.windows.len(), 2);
+    assert_eq!(usage.windows[0].used_percent, 52.0);
+    assert_eq!(usage.windows[1].minutes, 10_080);
+    assert!(!usage.limit_reached);
+}
+
+// ---- Antigravity (login in the keychain, go-keyring format) -----------------
+
+const AGY_BUNDLE: &str = "com.google.antigravity";
+
+fn b64(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| (n << 8) | b as u32) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { T[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+fn agy_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Antigravity")
+}
+
+/// Sign Antigravity in as `who`, the way its Go backend stores the login.
+fn agy_login(ctx: &Ctx, who: &str) {
+    let login = json!({
+        "token": {"access_token": format!("at-{who}"), "refresh_token": format!("rt-{who}"), "token_type": "Bearer"},
+        "auth_method": "consumer",
+        "id_token_email": format!("{who}@gmail.com"),
+    });
+    let value = format!("go-keyring-base64:{}", b64(login.to_string().as_bytes()));
+    ctx.secrets.set("gemini", "antigravity", &value).unwrap();
+    let dir = agy_dir(&ctx.home);
+    let mut storage = fs::read_to_string(dir.join("app_storage.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({"zoomLevel": "-1"}));
+    storage["agy.onboarding.lastLoginUsername"] = json!(format!("{who}@gmail.com"));
+    write(&dir.join("app_storage.json"), &storage);
+    fs::write(dir.join("credential-user-scope"), format!("scope-{who}")).unwrap();
+}
+
+fn agy_live(ctx: &Ctx) -> String {
+    let raw = ctx.secrets.get("gemini", "antigravity").unwrap().unwrap();
+    let text = aiom::provider::keychain_text(&raw).unwrap();
+    let who = serde_json::from_str::<Value>(&text).unwrap()["id_token_email"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches("@gmail.com")
+        .to_string();
+    let dir = agy_dir(&ctx.home);
+    assert_eq!(fs::read_to_string(dir.join("credential-user-scope")).unwrap(), format!("scope-{who}"));
+    assert_eq!(read(&dir.join("app_storage.json"))["agy.onboarding.lastLoginUsername"], format!("{who}@gmail.com"));
+    who
+}
+
+#[test]
+fn antigravity_switch_swaps_the_keychain_login_with_the_app_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = Ctx::for_test(dir.path(), true);
+    let apps = FakeApps::default();
+    apps.running.set(true);
+    ctx.apps = Box::new(apps);
+    let agy = get(&ctx, "antigravity");
+    assert!(agy.login_in_app());
+
+    agy_login(&ctx, "alice");
+    let a = ops::adopt(&ctx, &agy).unwrap().unwrap();
+    assert_eq!(a.name, "alice");
+    assert_eq!(a.identity.as_deref(), Some("alice@gmail.com"));
+    agy_login(&ctx, "bob");
+    ops::save(&ctx, &agy, "bob", false, None).unwrap();
+    assert!(ctx.apps.log().is_empty(), "saving never closes the app");
+
+    // The app changes an unrelated setting meanwhile.
+    let mut storage = read(&agy_dir(dir.path()).join("app_storage.json"));
+    storage["zoomLevel"] = json!("2");
+    write(&agy_dir(dir.path()).join("app_storage.json"), &storage);
+
+    let report = ops::switch(&ctx, &agy, "alice", false).unwrap();
+    assert_eq!(ctx.apps.log(), [format!("quit {AGY_BUNDLE}"), format!("launch {AGY_BUNDLE}")]);
+    assert_eq!(report.restarted_app.as_deref(), Some("Antigravity"));
+    assert_eq!(agy_live(&ctx), "alice");
+    assert_eq!(read(&agy_dir(dir.path()).join("app_storage.json"))["zoomLevel"], "2");
+
+    ops::switch(&ctx, &agy, "bob", false).unwrap();
+    assert_eq!(agy_live(&ctx), "bob");
+
+    // Logging out for a new account clears the keychain login only.
+    ops::app_logout(&ctx, &agy, Some("carol")).unwrap();
+    assert!(ctx.secrets.get("gemini", "antigravity").unwrap().is_none());
+    agy_login(&ctx, "carol");
+    let c = ops::adopt(&ctx, &agy).unwrap().unwrap();
+    assert_eq!(c.name, "carol");
+}
+
+#[test]
+fn antigravity_without_keychain_access_manages_nothing() {
+    let (_dir, ctx) = setup(false);
+    let agy = get(&ctx, "antigravity");
+    assert!(!agy.logged_in(&ctx));
+}
+
+/// A fake Google Code Assist server: answers loadCodeAssist then
+/// retrieveUserQuota, and records the bearer tokens it saw.
+fn code_assist_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1internal", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(requests) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut path, mut token, mut len) = (String::new(), String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("POST ") {
+                    path = rest.split(' ').next().unwrap_or_default().to_string();
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("authorization: bearer ") {
+                    token = v.trim().to_string();
+                }
+                if let Some(v) = lower.strip_prefix("content-length: ") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let json = if path.ends_with(":loadCodeAssist") {
+                json!({"cloudaicompanionProject": "proj-123"})
+            } else {
+                json!({"buckets": [
+                    {"modelId": "gemini-3-pro", "remainingFraction": 0.8, "resetTime": "2026-12-01T00:00:00Z"},
+                    {"modelId": "gemini-flash", "remainingFraction": 0.0, "resetTime": "2026-11-30T12:00:00Z"},
+                    {"modelId": "no-fraction"}
+                ]})
+            };
+            let body = json.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            seen.push(format!("{path} {token}"));
+        }
+        seen
+    });
+    (base, handle)
+}
+
+#[test]
+fn antigravity_usage_reads_a_live_keychain_token() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = Ctx::for_test(dir.path(), true);
+    let (base, server) = code_assist_server(2);
+    ctx.set_var("AIOM_CODE_ASSIST_URL", &base);
+    let agy = get(&ctx, "antigravity");
+
+    let far = "2099-01-01T00:00:00Z";
+    let login = json!({
+        "token": {"access_token": "live-token", "expiry": far},
+        "id_token_email": "me@gmail.com"
+    });
+    let value = format!("go-keyring-base64:{}", b64(login.to_string().as_bytes()));
+    ctx.secrets.set("gemini", "antigravity", &value).unwrap();
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    assert_eq!(
+        server.join().unwrap(),
+        ["/v1internal:loadCodeAssist live-token", "/v1internal:retrieveUserQuota live-token"]
+    );
+    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
+    assert!(usage.limit_reached, "flash is empty");
+    // Two buckets with a fraction; the one without is dropped.
+    assert_eq!(usage.windows.len(), 2);
+    assert_eq!(usage.windows[0].scope.as_deref(), Some("Gemini 3 Pro"));
+    assert_eq!(usage.windows[0].used_percent.round(), 20.0);
+    assert_eq!(usage.windows[1].scope.as_deref(), Some("Gemini Flash"));
+    assert_eq!(usage.windows[1].used_percent, 100.0);
+}
+
+#[test]
+fn antigravity_usage_skips_an_expired_keychain_token() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx::for_test(dir.path(), true);
+    let agy = get(&ctx, "antigravity");
+    let login = json!({"token": {"access_token": "old", "expiry": "2000-01-01T00:00:00Z"}, "id_token_email": "me@gmail.com"});
+    let value = format!("go-keyring-base64:{}", b64(login.to_string().as_bytes()));
+    ctx.secrets.set("gemini", "antigravity", &value).unwrap();
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    // No server: an expired token must not make any network call.
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    assert!(matches!(reports[0].usage, AccountUsage::Expired));
 }

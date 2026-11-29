@@ -190,7 +190,7 @@ function drawLive(p) {
 // is kept for a few minutes instead of being asked on every redraw.
 const USAGE_TTL_MS = 5 * 60 * 1000;
 
-const PLANS = { free: 'Free', plus: 'Plus', pro: 'Pro', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu' };
+const PLANS = { free: 'Free', plus: 'Plus', pro: 'Pro', max: 'Max', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu' };
 
 function planName(plan) {
   if (!plan) return '';
@@ -243,7 +243,10 @@ function drawUsage(p, a) {
     return text ? `<div class="usage muted">${esc(text)}</div>` : '';
   }
   if (r.state === 'expired') {
-    return '<div class="usage note warn">這個帳號存檔的登入已過期或已登出，查不到額度。切換過去使用一次就會更新。</div>';
+    const how = p.app_login
+      ? `打開 ${esc(p.app)} 更新登入後就能查`
+      : '切換過去使用一次就會更新';
+    return `<div class="usage note warn">這個帳號存檔的登入已過期或已登出，查不到額度。${how}。</div>`;
   }
   if (r.state === 'unavailable') return `<div class="usage note">${esc(r.reason)}</div>`;
   if (r.state === 'failed') return `<div class="usage note warn" title="${esc(r.error)}">查詢額度失敗：${esc(r.error)}</div>`;
@@ -256,21 +259,31 @@ function drawUsage(p, a) {
     const reset = w.resets_at
       ? `<span class="reset" title="${esc(when(w.resets_at))}">${esc(timeUntil(w.resets_at))}重置</span>`
       : '';
+    const name = (windowName(w.minutes) + (w.scope ? ` ${w.scope}` : '')).trim();
     return `
       <div class="limit">
-        <span class="label">${esc(windowName(w.minutes))}</span>
+        <span class="label">${esc(name)}</span>
         <span class="bar ${level}" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"
-          aria-label="${esc(windowName(w.minutes))}已用 ${Math.round(pct)}%"><i style="width:${pct}%"></i></span>
+          aria-label="${esc(name)}已用 ${Math.round(pct)}%"><i style="width:${pct}%"></i></span>
         <span class="pct">${Math.round(pct)}%</span>
         ${reset}
       </div>`;
   }).join('');
   const v = u.reset_vouchers;
-  const vouchers = v && v.available
-    ? (v.usable_now
-      ? `<span class="chip ok" title="在 Codex App 裡使用重置券，可以重置已用完的額度">重置券 ${v.available} 張・現在可用 ${v.usable_now} 張</span>`
-      : `<span class="chip" title="額度用完時，可以在 Codex App 裡用重置券重置額度">重置券 ${v.available} 張</span>`)
-    : '';
+  let vouchers = '';
+  if (v && v.available) {
+    const expires = v.expires || [];
+    const date = (s) => new Date(s * 1000).toLocaleDateString('zh-TW', { month: 'numeric', day: 'numeric' });
+    const soon = expires.length && expires[0] - Date.now() / 1000 < 3 * 86400;
+    const first = expires.length
+      ? `・${expires.length > 1 ? '最早 ' : ''}${date(expires[0])} 到期`
+      : '';
+    const usable = v.usable_now ? `・現在可用 ${v.usable_now} 張` : '';
+    const list = expires.map((s) => `${when(s)} 到期`).join('\n');
+    const how = v.usable_now ? '在 Codex App 裡使用重置券，可以重置已用完的額度' : '額度用完時，可以在 Codex App 裡用重置券重置額度';
+    const kind = v.usable_now ? 'ok' : (soon ? 'warn' : '');
+    vouchers = `<span class="chip ${kind}" title="${esc(how + (list ? `\n${list}` : ''))}">重置券 ${v.available} 張${first}${usable}</span>`;
+  }
   const chips = plan || out || vouchers ? `<div class="chips">${plan}${out}${vouchers}</div>` : '';
   return `<div class="usage">${chips}${windows || '<span class="muted">沒有回報額度限制</span>'}</div>`;
 }
@@ -325,6 +338,7 @@ function drawAccounts(p) {
 // Things worth knowing about one provider that the backend cannot tell.
 const PROVIDER_NOTES = {
   claude: '這裡管理的是 Claude Code 命令列工具（claude 指令）的登入。Claude 桌面 App 的帳號請到左側的「Claude Desktop」管理。',
+  gemini: '這裡管理的是 Gemini CLI（gemini 指令）的登入。Antigravity 的帳號請到左側的「Antigravity」管理。',
 };
 
 // Why each unavailable button is unavailable, in the order the buttons appear.

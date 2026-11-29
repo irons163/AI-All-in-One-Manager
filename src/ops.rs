@@ -231,7 +231,7 @@ fn backup(ctx: &Ctx, p: &Provider, live: &Live) -> Result<Backup> {
     let present = write_snapshot(ctx, p, &loc, live)?;
     let meta = BackupMeta {
         created_at: now,
-        identity: p.live_identity(),
+        identity: p.live_identity(ctx),
         artifacts: present.clone(),
     };
     atomic_write(
@@ -281,7 +281,7 @@ fn sync_back(
     backup_dir: &std::path::Path,
     warnings: &mut Vec<String>,
 ) -> Result<bool> {
-    let live_id = p.live_identity();
+    let live_id = p.live_identity(ctx);
     let Some(name) = active else {
         warnings.push(format!(
             "the previous {} login ({}) was not saved as an account; a copy is in {}",
@@ -311,7 +311,7 @@ fn sync_back(
     if live_id.is_some() {
         meta.identity = live_id;
     }
-    if let Some(label) = p.live_label() {
+    if let Some(label) = p.live_label(ctx) {
         meta.label = Some(label);
     }
     store::save_meta(ctx, &meta)?;
@@ -356,9 +356,9 @@ pub fn save(
         provider: p.id.clone(),
         created_at: existing.as_ref().map(|m| m.created_at).unwrap_or(now),
         updated_at: now,
-        identity: p.live_identity(),
+        identity: p.live_identity(ctx),
         label: p
-            .live_label()
+            .live_label(ctx)
             .or_else(|| existing.as_ref().and_then(|m| m.label.clone())),
         note: note.or_else(|| existing.and_then(|m| m.note)),
         artifacts,
@@ -432,13 +432,13 @@ pub fn adopt(ctx: &Ctx, p: &Provider) -> Result<Option<Adopted>> {
     if !p.logged_in(ctx) {
         return Ok(None);
     }
-    let live_id = p.live_identity();
+    let live_id = p.live_identity(ctx);
     if let Some(name) = store::active(ctx, &p.id)? {
         if let Some(mut meta) = store::load_meta(ctx, &p.id, &name)? {
             if compatible(&live_id, &meta.identity) {
                 // Nothing to save, but an account saved before its label was
                 // readable can learn it now. Metadata only; no credentials.
-                if let Some(label) = p.live_label().filter(|l| meta.label.as_ref() != Some(l)) {
+                if let Some(label) = p.live_label(ctx).filter(|l| meta.label.as_ref() != Some(l)) {
                     meta.label = Some(label);
                     store::save_meta(ctx, &meta)?;
                 }
@@ -468,7 +468,7 @@ pub fn adopt(ctx: &Ctx, p: &Provider) -> Result<Option<Adopted>> {
     if let Some(mut meta) = existing {
         meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, &meta.name), &live)?;
         meta.updated_at = now_secs();
-        if let Some(label) = p.live_label() {
+        if let Some(label) = p.live_label(ctx) {
             meta.label = Some(label);
         }
         store::save_meta(ctx, &meta)?;
@@ -487,7 +487,7 @@ pub fn adopt(ctx: &Ctx, p: &Provider) -> Result<Option<Adopted>> {
         .get(&p.id)
         .filter(|n| store::validate_name(n).is_ok() && !accounts.iter().any(|m| &m.name == *n))
         .cloned();
-    let label = p.live_label();
+    let label = p.live_label(ctx);
     let name = pending.unwrap_or_else(|| {
         fresh_name(&accounts, label.as_deref().or(live_id.as_deref()))
     });
@@ -539,7 +539,7 @@ pub fn switch(ctx: &Ctx, p: &Provider, name: &str, force: bool) -> Result<Switch
     };
 
     let same = active.as_deref() == Some(name);
-    if same && !force && p.logged_in(ctx) && compatible(&p.live_identity(), &target.identity) {
+    if same && !force && p.logged_in(ctx) && compatible(&p.live_identity(ctx), &target.identity) {
         // The live copy is this account and is at least as fresh as the
         // snapshot; re-applying could roll back a refreshed token. Checked
         // before closing any app, so a no-op switch never interrupts it.
@@ -568,7 +568,7 @@ fn switch_closed(
     let same = active == Some(name);
     let live = read_live(ctx, p)?;
     let logged_in = has_primary(p, &live);
-    let live_id = p.live_identity();
+    let live_id = p.live_identity(ctx);
     if logged_in {
         let made = backup(ctx, p, &live)?;
         if same {
@@ -620,7 +620,7 @@ pub fn sync(ctx: &Ctx, p: &Provider, force: bool) -> Result<Meta> {
     if !has_primary(p, &live) {
         bail!("{} is not logged in", p.name);
     }
-    let live_id = p.live_identity();
+    let live_id = p.live_identity(ctx);
     if !compatible(&live_id, &meta.identity) && !force {
         bail!(
             "the live {} login is {} but the active account '{name}' is {}; save it as its own account with `aiom add {} <name>`, or use --force to overwrite '{name}'",
@@ -635,7 +635,7 @@ pub fn sync(ctx: &Ctx, p: &Provider, force: bool) -> Result<Meta> {
     if live_id.is_some() {
         meta.identity = live_id;
     }
-    if let Some(label) = p.live_label() {
+    if let Some(label) = p.live_label(ctx) {
         meta.label = Some(label);
     }
     store::save_meta(ctx, &meta)?;
@@ -685,7 +685,7 @@ pub fn account_artifact(
         .ok_or_else(|| anyhow!("{} has no credential named '{artifact}'", p.name))?;
     if active == Some(meta.name.as_str())
         && p.logged_in(ctx)
-        && compatible(&p.live_identity(), &meta.identity)
+        && compatible(&p.live_identity(ctx), &meta.identity)
     {
         if let Some(data) = art.read_live(ctx)? {
             return Ok(Some(data));
@@ -893,8 +893,8 @@ pub fn status(ctx: &Ctx, p: &Provider) -> Result<Status> {
         None => None,
     };
     let logged_in = p.logged_in(ctx);
-    let live_identity = if logged_in { p.live_identity() } else { None };
-    let live_label = if logged_in { p.live_label() } else { None };
+    let live_identity = if logged_in { p.live_identity(ctx) } else { None };
+    let live_label = if logged_in { p.live_label(ctx) } else { None };
     let matches_active = match &active {
         Some(meta) => logged_in && compatible(&live_identity, &meta.identity),
         None => false,

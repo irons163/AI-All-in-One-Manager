@@ -51,6 +51,33 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Unix seconds of an RFC 3339 UTC time such as `2026-11-30T20:19:03.889Z`
+/// (fractions ignored). Other offsets are not accepted.
+pub fn parse_utc(text: &str) -> Option<u64> {
+    let text = text.strip_suffix('Z').or_else(|| text.strip_suffix("+00:00"))?;
+    let (date, time) = text.split_once('T')?;
+    let mut date = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (date.next()??, date.next()??, date.next()??);
+    let time = time.split('.').next()?;
+    let mut time = time.split(':').map(|p| p.parse::<u64>().ok());
+    let (h, min, s) = (time.next()??, time.next()??, time.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || s > 60 {
+        return None;
+    }
+    let days = days_from_civil(y, m as u32, d as u32);
+    u64::try_from(days * 86_400 + (h * 3600 + min * 60 + s) as i64).ok()
+}
+
 #[cfg(unix)]
 pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -147,61 +174,66 @@ pub fn jwt_claim(token: &str, claim: &str) -> Option<String> {
     json_get(&json, claim)?.as_str().map(str::to_string)
 }
 
-fn split_last(path: &str) -> (Option<&str>, &str) {
-    match path.rsplit_once('.') {
-        Some((parents, last)) => (Some(parents), last),
-        None => (None, path),
-    }
-}
 
 /// Look up a dotted path such as `security.auth` in a JSON value.
+/// The segments of a dotted key path. `\\.` stands for a dot inside a key,
+/// for keys such as `agy.onboarding.lastLoginUsername` that contain dots.
+fn path_segments(path: &str) -> Vec<String> {
+    let mut segments = vec![String::new()];
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'.') => {
+                chars.next();
+                segments.last_mut().expect("never empty").push('.');
+            }
+            '.' => segments.push(String::new()),
+            c => segments.last_mut().expect("never empty").push(c),
+        }
+    }
+    segments
+}
+
 pub fn json_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
-    for seg in path.split('.') {
-        cur = cur.as_object()?.get(seg)?;
+    for seg in path_segments(path) {
+        cur = cur.as_object()?.get(&seg)?;
     }
     Some(cur)
 }
-
-/// Set a dotted path, creating intermediate objects as needed.
 pub fn json_set(root: &mut Value, path: &str, new: Value) {
-    let (parents, last) = split_last(path);
+    let mut segments = path_segments(path);
+    let last = segments.pop().expect("never empty");
     let mut cur = root;
-    if let Some(parents) = parents {
-        for seg in parents.split('.') {
-            if !cur.is_object() {
-                *cur = Value::Object(Map::new());
-            }
-            cur = cur
-                .as_object_mut()
-                .expect("just ensured object")
-                .entry(seg.to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
+    for seg in segments {
+        if !cur.is_object() {
+            *cur = Value::Object(Map::new());
         }
+        cur = cur
+            .as_object_mut()
+            .expect("just ensured object")
+            .entry(seg)
+            .or_insert_with(|| Value::Object(Map::new()));
     }
     if !cur.is_object() {
         *cur = Value::Object(Map::new());
     }
     cur.as_object_mut()
         .expect("just ensured object")
-        .insert(last.to_string(), new);
+        .insert(last, new);
 }
-
-/// Remove a dotted path. Returns whether something was removed. Keeps the
-/// order of the remaining keys.
 pub fn json_remove(root: &mut Value, path: &str) -> bool {
-    let (parents, last) = split_last(path);
+    let mut segments = path_segments(path);
+    let last = segments.pop().expect("never empty");
     let mut cur = root;
-    if let Some(parents) = parents {
-        for seg in parents.split('.') {
-            match cur.as_object_mut().and_then(|m| m.get_mut(seg)) {
-                Some(next) => cur = next,
-                None => return false,
-            }
+    for seg in segments {
+        match cur.as_object_mut().and_then(|m| m.get_mut(&seg)) {
+            Some(next) => cur = next,
+            None => return false,
         }
     }
     match cur.as_object_mut() {
-        Some(map) => map.shift_remove(last).is_some(),
+        Some(map) => map.shift_remove(&last).is_some(),
         None => false,
     }
 }
@@ -323,9 +355,73 @@ pub fn http_get(url: &str, headers: &[(&str, &str)], timeout_secs: u64) -> anyho
     Ok((code, body))
 }
 
+/// POST `body` to `url` with `curl`. Headers (which may carry credentials)
+/// go through stdin; the body is passed as an argument, so it must not be
+/// secret. Returns the HTTP status and the response body.
+pub fn http_post(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    timeout_secs: u64,
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    use anyhow::bail;
+    use std::process::{Command, Stdio};
+
+    let mut input = String::new();
+    for (name, value) in headers {
+        if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            bail!("invalid HTTP header {name}");
+        }
+        input.push_str(&format!("{name}: {value}\n"));
+    }
+    let mut child = Command::new("curl")
+        .args(["--silent", "--show-error", "--max-time"])
+        .arg(timeout_secs.to_string())
+        .args(["--header", "@-", "--write-out", "\n%{http_code}"])
+        .args(["--data-binary", body, "--", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running curl")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).context("passing headers to curl")?;
+    }
+    let out = child.wait_with_output().context("running curl")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("{}", err.trim().trim_start_matches("curl: "));
+    }
+    let mut resp = out.stdout;
+    let split = resp.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+    let code = std::str::from_utf8(&resp[split..])
+        .ok()
+        .and_then(|c| c.trim().parse().ok())
+        .context("curl did not report an HTTP status")?;
+    resp.truncate(split);
+    Ok((code, resp))
+}
+
 /// A numeric claim of a JWT, such as `exp`.
 pub fn jwt_number(token: &str, claim: &str) -> Option<u64> {
     let payload = token.split('.').nth(1)?;
     let json: Value = serde_json::from_slice(&b64url_decode(payload)?).ok()?;
     json.get(claim)?.as_u64()
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn escaped_dots_stay_in_the_key() {
+        let mut v = json!({"a.b": 1, "a": {"b": 2}});
+        assert_eq!(json_get(&v, "a\\.b"), Some(&json!(1)));
+        assert_eq!(json_get(&v, "a.b"), Some(&json!(2)));
+        json_set(&mut v, "x\\.y", json!(3));
+        assert_eq!(v["x.y"], 3);
+        assert!(json_remove(&mut v, "a\\.b"));
+        assert!(v.get("a.b").is_none() && v["a"]["b"] == 2);
+    }
 }

@@ -26,7 +26,7 @@
     },
     {
       id: 'claude-desktop', name: 'Claude Desktop', builtin: true, cli: null, cli_installed: true,
-      app: 'Claude', app_login: true, app_installed: true, app_running: true,
+      app: 'Claude', app_login: true, app_installed: true, app_running: true, usage: true,
       logged_in: true, live_identity: '0e58fc24-9663-4eba-a2f5-04424cd4a921', active: 'main', matches_active: true,
       accounts: [
         account('main', '0e58fc24-9663-4eba-a2f5-04424cd4a921', '個人', 7200, true),
@@ -158,13 +158,30 @@
         [{ minutes: 300, used_percent: 12, resets_at: now + 3 * hour }, { minutes: 10080, used_percent: 41, resets_at: now + 3 * 86400 }],
         [{ minutes: 300, used_percent: 0, resets_at: now + 5 * hour }, { minutes: 10080, used_percent: 100, resets_at: now + 20 * hour }],
       ];
+      if (provider === 'claude-desktop') {
+        return p.accounts.map((a, i) => ({
+          name: a.name, active: a.active, state: 'ok',
+          usage: {
+            plan: i ? 'max' : 'pro', limit_reached: false, reset_vouchers: null,
+            windows: [
+              { minutes: 300, used_percent: 52, resets_at: now + 2 * hour },
+              { minutes: 10080, used_percent: 36, resets_at: now + 45 * 60 },
+              ...(i ? [{ minutes: 10080, used_percent: 8, resets_at: now + 4 * 86400, scope: 'Sonnet' }] : []),
+            ],
+          },
+        }));
+      }
       return p.accounts.map((a, i) => (i === 2
         ? { name: a.name, active: a.active, state: 'expired' }
         : {
           name: a.name, active: a.active, state: 'ok',
           usage: {
             plan: 'plus', windows: demo[i % 2], limit_reached: demo[i % 2][1].used_percent >= 100,
-            reset_vouchers: { available: i + 1, usable_now: demo[i % 2][1].used_percent >= 100 ? 1 : 0 },
+            reset_vouchers: {
+              available: i + 1,
+              usable_now: demo[i % 2][1].used_percent >= 100 ? 1 : 0,
+              expires: Array.from({ length: i + 1 }, (_, k) => now + (8 + k * 11) * 86400),
+            },
           },
         }));
     },

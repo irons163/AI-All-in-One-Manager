@@ -47,6 +47,20 @@ pub enum UsageApi {
     /// ChatGPT's Codex usage endpoint. The credentials are the JSON artifact
     /// `artifact`, holding `tokens.access_token` and `tokens.account_id`.
     Codex { artifact: String },
+    /// Anthropic's OAuth usage endpoint, with the token of Claude Code's
+    /// credentials JSON (`claudeAiOauth`): the first of `artifacts` present.
+    ClaudeCode { artifacts: Vec<String> },
+    /// Anthropic's OAuth usage endpoint, with a token from Claude Desktop's
+    /// token cache (`artifact`, a json-keys artifact), which Electron's
+    /// safeStorage encrypts with a key kept in the keychain.
+    ClaudeDesktop {
+        artifact: String,
+        keychain_service: String,
+        keychain_account: String,
+    },
+    /// Google Code Assist usage (Antigravity), with the token in the
+    /// keychain artifact `artifact`.
+    Antigravity { artifact: String },
 }
 
 #[derive(Debug, Clone)]
@@ -83,11 +97,37 @@ pub enum IdentitySource {
         id_path: PathBuf,
         id_key: String,
     },
+    /// A string at a dotted key of JSON kept in a keychain item. Values that
+    /// go-keyring wrote as `go-keyring-base64:…` are decoded first.
+    KeychainJson {
+        service: String,
+        account: String,
+        key: String,
+    },
+}
+
+/// The text of a keychain value: go-keyring stores some values as
+/// `go-keyring-base64:` followed by base64.
+pub fn keychain_text(raw: &str) -> Option<String> {
+    match raw.strip_prefix("go-keyring-base64:") {
+        Some(encoded) => String::from_utf8(crate::util::b64url_decode(encoded.trim())?).ok(),
+        None => Some(raw.to_string()),
+    }
 }
 
 impl IdentitySource {
-    fn resolve(&self) -> Option<String> {
+    fn resolve(&self, ctx: &Ctx) -> Option<String> {
         let (path, key) = match self {
+            IdentitySource::KeychainJson {
+                service,
+                account,
+                key,
+            } => {
+                let raw = ctx.secrets.get(service, account).ok()??;
+                let root: Value = serde_json::from_str(&keychain_text(&raw)?).ok()?;
+                let value = json_get(&root, key)?.as_str()?.trim();
+                return (!value.is_empty()).then(|| value.to_string());
+            }
             IdentitySource::JsonString { path, key }
             | IdentitySource::JwtClaim { path, key, .. }
             | IdentitySource::Present { path, key, .. } => (path, key),
@@ -111,7 +151,9 @@ impl IdentitySource {
             IdentitySource::JsonString { .. } => Some(value.to_string()),
             IdentitySource::JwtClaim { claim, .. } => jwt_claim(value, claim),
             IdentitySource::Present { label, .. } => Some(label.clone()),
-            IdentitySource::CachedEmail { .. } => unreachable!("returned above"),
+            IdentitySource::CachedEmail { .. } | IdentitySource::KeychainJson { .. } => {
+                unreachable!("returned above")
+            }
         }
     }
 }
@@ -211,13 +253,13 @@ fn email_after(bytes: &[u8], needle: &[u8]) -> Option<String> {
 
 impl Provider {
     /// Who is logged in right now, if the provider's files say.
-    pub fn live_identity(&self) -> Option<String> {
-        self.identity.iter().find_map(IdentitySource::resolve)
+    pub fn live_identity(&self, ctx: &Ctx) -> Option<String> {
+        self.identity.iter().find_map(|s| s.resolve(ctx))
     }
 
     /// A friendlier name for the live account (an email), when there is one.
-    pub fn live_label(&self) -> Option<String> {
-        self.label.iter().find_map(IdentitySource::resolve)
+    pub fn live_label(&self, ctx: &Ctx) -> Option<String> {
+        self.label.iter().find_map(|s| s.resolve(ctx))
     }
 
     /// The same label, read from a saved account instead of the live files.
@@ -342,7 +384,9 @@ fn claude(ctx: &Ctx) -> Provider {
         artifacts,
         identity: vec![json_string(&state_file, "oauthAccount.emailAddress")],
         label: Vec::new(),
-        usage: None,
+        usage: Some(UsageApi::ClaudeCode {
+            artifacts: vec!["keychain-credentials".into(), "credentials.json".into()],
+        }),
         builtin: true,
     }
 }
@@ -395,7 +439,11 @@ fn claude_desktop(ctx: &Ctx) -> Provider {
             id_path: config.clone(),
             id_key: "lastKnownAccountUuid".into(),
         }],
-        usage: None,
+        usage: Some(UsageApi::ClaudeDesktop {
+            artifact: "config-oauth".into(),
+            keychain_service: "Claude Safe Storage".into(),
+            keychain_account: "Claude Key".into(),
+        }),
         builtin: true,
     }
 }
@@ -450,6 +498,61 @@ fn codex(ctx: &Ctx) -> Provider {
         label: Vec::new(),
         usage: Some(UsageApi::Codex {
             artifact: "auth.json".into(),
+        }),
+        builtin: true,
+    }
+}
+
+/// Google Antigravity (desktop app). Its Go backend keeps the Google login
+/// in the keychain item `gemini` / `antigravity` (JSON with the OAuth token
+/// and `id_token_email`, base64 in go-keyring's format). The app also notes
+/// the last login's name in `app_storage.json` and a per-user scope in
+/// `credential-user-scope`. The app and its language server hold the login
+/// in memory, so the app is quit while these are swapped. Without keychain
+/// access there is nothing to manage.
+fn antigravity(ctx: &Ctx) -> Provider {
+    let dir = ctx.home.join("Library/Application Support/Antigravity");
+    let mut artifacts = Vec::new();
+    if ctx.keychain {
+        artifacts.push(Artifact::keychain("keychain-login", "gemini", "antigravity", true));
+    }
+    artifacts.push(Artifact::json_keys(
+        "app-storage-login",
+        dir.join("app_storage.json"),
+        &[
+            "agy\\.onboarding\\.lastLoginUsername",
+            "agy\\.onboarding\\.lastLoginIsGcpTos",
+        ],
+        false,
+    ));
+    artifacts.push(Artifact::file(
+        "credential-user-scope",
+        dir.join("credential-user-scope"),
+        false,
+    ));
+    Provider {
+        id: "antigravity".into(),
+        name: "Antigravity".into(),
+        binary: None,
+        login: None,
+        install: None,
+        app: Some(AppInfo {
+            bundle_id: "com.google.antigravity".into(),
+            name: "Antigravity".into(),
+            paths: vec![
+                PathBuf::from("/Applications/Antigravity.app"),
+                ctx.home.join("Applications").join("Antigravity.app"),
+            ],
+        }),
+        artifacts,
+        identity: vec![IdentitySource::KeychainJson {
+            service: "gemini".into(),
+            account: "antigravity".into(),
+            key: "id_token_email".into(),
+        }],
+        label: Vec::new(),
+        usage: Some(UsageApi::Antigravity {
+            artifact: "keychain-login".into(),
         }),
         builtin: true,
     }
@@ -550,6 +653,7 @@ pub fn builtins(ctx: &Ctx) -> Vec<Provider> {
         claude_desktop(ctx),
         codex(ctx),
         gemini(ctx),
+        antigravity(ctx),
         grok(ctx),
         opencode(ctx),
     ]
@@ -1016,7 +1120,7 @@ mod tests {
         )
         .unwrap();
         let providers = load_all(&ctx).unwrap();
-        assert_eq!(providers.len(), 6);
+        assert_eq!(providers.len(), builtins(&ctx).len(), "replaced, not added");
         let grok = find(&providers, "grok").unwrap();
         assert!(!grok.builtin);
         assert!(matches!(

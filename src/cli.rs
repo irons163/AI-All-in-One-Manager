@@ -349,23 +349,44 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
                                 .resets_at
                                 .map(|at| format!(", resets {}", time_until(at, now)))
                                 .unwrap_or_default();
-                            format!("{} {:.0}%{resets}", window_name(w.minutes), w.used_percent)
+                            let scope = w.scope.as_ref().map(|s| format!(" {s}")).unwrap_or_default();
+                            let label = format!("{}{scope}", window_name(w.minutes));
+                            format!("{} {:.0}%{resets}", label.trim(), w.used_percent)
                         })
                         .collect();
                     let colour = if usage.limit_reached { Some("31") } else { None };
                     let text = if windows.is_empty() { "no limits reported".into() } else { windows.join("; ") };
                     row.push((text, colour));
-                    row.push(match usage.reset_vouchers {
-                        Some(v) if v.usable_now > 0 => {
-                            (format!("{} ({} usable now)", v.available, v.usable_now), Some("32"))
+                    row.push(match &usage.reset_vouchers {
+                        Some(v) if v.available > 0 => {
+                            let mut text = v.available.to_string();
+                            if !v.expires.is_empty() {
+                                let when: Vec<String> = v
+                                    .expires
+                                    .iter()
+                                    .map(|&at| time_until(at, now).trim_start_matches("in ").to_string())
+                                    .collect();
+                                text.push_str(&format!(", expire in {}", when.join(" / ")));
+                            }
+                            if v.usable_now > 0 {
+                                text.push_str(&format!(" ({} usable now)", v.usable_now));
+                                (text, Some("32"))
+                            } else {
+                                (text, None)
+                            }
                         }
-                        Some(v) => (v.available.to_string(), None),
+                        Some(_) => ("0".into(), None),
                         None => ("-".into(), None),
                     });
                 }
                 AccountUsage::Expired => {
                     row.push(("-".into(), None));
-                    row.push(("saved login expired; switch to it and use it once to refresh".into(), Some("33")));
+                    let hint = if let Some(app) = p.app.as_ref().filter(|_| p.login_in_app()) {
+                        format!("saved login expired; open {} to refresh it", app.name)
+                    } else {
+                        "saved login expired; switch to it and use it once to refresh".into()
+                    };
+                    row.push((hint, Some("33")));
                 }
                 AccountUsage::Unavailable { reason } => {
                     row.push(("-".into(), None));
@@ -378,10 +399,18 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
             }
             rows.push(row);
         }
-        print_table(paint, &["", "ACCOUNT", "PLAN", "USED", "RESET VOUCHERS"], &rows);
+        let vouchers = reports.iter().any(|r| {
+            matches!(&r.usage, AccountUsage::Ok { usage } if usage.reset_vouchers.is_some())
+        });
+        if vouchers {
+            print_table(paint, &["", "ACCOUNT", "PLAN", "USED", "RESET VOUCHERS"], &rows);
+        } else {
+            rows.iter_mut().for_each(|row| row.truncate(4));
+            print_table(paint, &["", "ACCOUNT", "PLAN", "USED"], &rows);
+        }
     }
     if !shown && !explicit {
-        println!("No saved accounts of a provider that reports usage (currently: codex).");
+        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity).");
     }
     Ok(())
 }

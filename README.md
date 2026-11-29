@@ -55,6 +55,15 @@ aiom login claude-desktop work
 aiom use claude-desktop work
 ```
 
+### Antigravity（`antigravity`）
+
+Google 的 Antigravity 是另一個 provider，和 Gemini CLI 的登入彼此獨立。做法和 Claude 桌面 App 相同：
+
+- **切換時會先關閉 Antigravity**，換好登入再自動重新開啟；Antigravity 裡進行中的對話與工作會被中斷，AIOM 會先確認。
+- **登入新帳號**：AIOM 會備份並清掉目前的登入，再重新開啟 Antigravity；在 Antigravity 裡登入另一個 Google 帳號後回到 AIOM，就會自動存成你取的名稱。
+- **管理的內容**：Keychain 的 `gemini` / `antigravity` 項目（Antigravity 的 Google 登入，帳號以其中的信箱辨識），以及 `~/Library/Application Support/Antigravity/` 底下 `app_storage.json` 的上次登入名稱欄位與 `credential-user-scope`。對話、專案與其他設定都不會動。
+- 這個 provider 需要 Keychain；設定 `AIOM_NO_KEYCHAIN` 時不會管理任何東西。
+
 ### Codex App（ChatGPT.app）
 
 OpenAI 的 Codex 桌面 App（安裝後叫 **ChatGPT.app**，舊版叫 Codex.app）和 Codex CLI 共用 `~/.codex/auth.json`，並在執行中把登入留在記憶體。所以 Codex App 開著時，AIOM 切換 `codex` 帳號或用 `codex login` 登入新帳號，都會先正常關閉它，換好登入後再自動重新開啟；App 沒開就不會去開它。App 裡進行中的工作會被中斷，AIOM 會先跳出確認。第一次 macOS 會詢問是否允許 AIOM（或從終端機登入時的「終端機」）控制 ChatGPT，請按允許。在終端機裡執行中的 `codex` 工作階段仍要自己重新啟動。
@@ -126,7 +135,7 @@ opencode  installed  logged in      (not saved)     0
 | `aiom sync [provider]` | 把目前登入（含刷新過的 token）更新回使用中帳號的存檔 |
 | `aiom rename <provider> <old> <new>` | 重新命名帳號 |
 | `aiom remove <provider> <name>` | 刪除帳號存檔，不影響目前登入（別名 `rm`；`-y` 略過確認） |
-| `aiom usage [provider]` | 查詢每個帳號的使用額度（目前支援 `codex`），見下方「使用額度」 |
+| `aiom usage [provider]` | 查詢每個帳號的使用額度（支援 `codex`、`claude-desktop`、`claude`），見下方「使用額度」 |
 | `aiom restore <provider>` | 還原上一次切換前的登入狀態 |
 | `aiom path` | 顯示 aiom 的資料目錄 |
 
@@ -139,6 +148,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | `claude-desktop` | Claude 桌面 App 的登入（見上方「Claude 桌面 App」），切換時會關閉並重新開啟 Claude | — |
 | `claude` | macOS：Keychain 的 `Claude Code-credentials`；其他系統：`~/.claude/.credentials.json`。另外加上 `~/.claude.json` 裡的 `oauthAccount` 欄位（檔案其他內容不動） | `CLAUDE_CONFIG_DIR` |
 | `codex` | `~/.codex/auth.json`（Codex App 也用這份，見上方「Codex App」），Codex App 執行中時切換會關閉並重新開啟它 | `CODEX_HOME` |
+| `antigravity` | Antigravity 桌面 App 的登入（見上方「Antigravity」），切換時會關閉並重新開啟 Antigravity | — |
 | `gemini` | `~/.gemini/oauth_creds.json`、`google_accounts.json`、`.env`、`settings.json` 裡的認證方式欄位；macOS 另含 Keychain 的 `gemini-cli-oauth` | `GEMINI_CLI_HOME` |
 | `grok` | `~/.grok/auth.json` | `GROK_HOME` |
 | `opencode` | `~/.local/share/opencode/auth.json` | `XDG_DATA_HOME` |
@@ -181,10 +191,16 @@ jwt_claim = "email"          # 省略 jwt_claim 則直接取該欄位的字串
 
 ## 使用額度
 
-AIOM 可以顯示每個 **Codex** 帳號的 5 小時與每週額度：已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
+AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code** 與 **Antigravity**。
 
-- 視窗：打開「Codex」頁就會自動查詢，結果保留 5 分鐘；按「已儲存的帳號」右邊的「更新額度」可立即重新查詢。
-- 命令列：`aiom usage` 或 `aiom usage codex`。
+**Codex**：5 小時與每週額度——已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**、各自何時到期（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
+
+**Claude Desktop、Claude Code**：5 小時與每週額度（方案有分模型的每週額度時，也會顯示 Opus、Sonnet 各自的用量）、何時重置、方案（Pro、Max…）。做法和 Claude Code 的 `/usage` 相同：向 `https://api.anthropic.com/api/oauth/usage` 查詢。Claude Desktop 的登入以這台 Mac 鑰匙圈裡的「Claude Safe Storage」加密，AIOM 要先讀出這把金鑰才能解開存檔，所以**第一次查詢時 macOS 可能會詢問 `security` 能否存取「Claude Safe Storage」**，按「允許」即可（按「拒絕」只會讓 Claude 的額度顯示查詢失敗）。
+
+- 視窗：打開「Codex」或「Claude Desktop」頁就會自動查詢，結果保留 5 分鐘；按「已儲存的帳號」右邊的「更新額度」可立即重新查詢。
+**Antigravity**：每個模型各自的剩餘額度與重置時間。它的 Google 登入存在鑰匙圈，access token 大約一小時過期，而 Antigravity 只在記憶體裡更新、用過才寫回鑰匙圈。AIOM **只在存檔的 token 還沒過期時才查**，不會自己去換新的 token；過期時會顯示「打開 Antigravity 更新登入後就能查」。所以要看得到數字，通常得先在 Antigravity 裡用過一次。查詢向 Google 的 `https://cloudcode-pa.googleapis.com/v1internal`（和 Gemini CLI 相同的後端）。
+
+- 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`。
 
 ```text
 codex (Codex)
@@ -193,12 +209,12 @@ codex (Codex)
    personal  plus  5h 0%, resets in 5h 0m; week 100%, resets in 19h 59m  1 (usable now)
 ```
 
-做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號的登入向 `https://chatgpt.com/backend-api/wham/usage` 查詢。
+Codex 的做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號的登入向 `https://chatgpt.com/backend-api/wham/usage` 查詢，重置券的到期時間則向 `…/wham/rate-limit-reset-credits` 查詢（只讀，AIOM 不會使用重置券）。
 
 - **只讀**：使用中的帳號用目前的登入（最新），其他帳號用存檔；只在記憶體裡讀取，不會刷新或改寫任何憑證。
-- 每個帳號的憑證只送到 OpenAI 自己的伺服器，經由 `curl` 的標準輸入傳遞，不會出現在指令列上。
-- 存檔的登入過期（Codex 的登入約 10 天）或已在別處登出時，會顯示「已過期」。切換到那個帳號用一次，Codex 就會更新登入。
-- 這不是 OpenAI 公開文件中的 API，日後可能變動。
+- 每個帳號的憑證只送到該服務自己的伺服器（OpenAI 或 Anthropic），經由 `curl` 的標準輸入傳遞，不會出現在指令列上；解密 Claude Desktop 存檔的金鑰只在記憶體中使用。
+- 存檔的登入過期（Codex 的登入約 10 天）或已在別處登出時，會顯示「已過期」。切換到那個帳號用一次，Codex 或 Claude 就會更新登入。
+- 這些都不是 OpenAI、Anthropic、Google 公開文件中的 API，日後可能變動。
 
 ## 運作方式與安全性
 

@@ -77,7 +77,9 @@ impl Artifact {
     pub fn describe(&self) -> String {
         match &self.kind {
             Kind::File { path } => path.display().to_string(),
-            Kind::JsonKeys { path, keys } => format!("{} [{}]", path.display(), keys.join(", ")),
+            Kind::JsonKeys { path, keys } => {
+                format!("{} [{}]", path.display(), keys.join(", ").replace("\\.", "."))
+            }
             Kind::Dir { path } => format!("{}/", path.display()),
             Kind::Keychain { service, account } => format!("keychain: {service} ({account})"),
         }

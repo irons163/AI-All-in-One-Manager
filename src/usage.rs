@@ -7,12 +7,18 @@ use crate::ops;
 use crate::provider::{Provider, UsageApi};
 use crate::store::{self, Meta};
 use crate::util;
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
 /// ChatGPT's endpoint the Codex CLI and app use for their usage display.
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+/// Anthropic's endpoint Claude Code's `/usage` and the Claude apps use.
+pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// Google Code Assist, the backend Antigravity and Gemini CLI share. The
+/// method name is appended, e.g. `:retrieveUserQuota`.
+pub const CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 const TIMEOUT_SECS: u64 = 15;
 
 /// One rolling limit, such as "5 hours" or "a week".
@@ -23,6 +29,9 @@ pub struct Window {
     pub used_percent: f64,
     /// When the window resets, as Unix seconds.
     pub resets_at: Option<u64>,
+    /// What the window is limited to, when not everything (e.g. "Opus").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -37,11 +46,14 @@ pub struct Usage {
     pub reset_vouchers: Option<Vouchers>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Vouchers {
     pub available: u64,
     /// How many can be used right now (only when a limit is used up).
     pub usable_now: u64,
+    /// When each available voucher expires (Unix seconds), soonest first.
+    /// Empty if the list of vouchers could not be read.
+    pub expires: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -69,8 +81,14 @@ pub struct AccountReport {
 /// parallel without the context.
 enum Query {
     Codex { token: String, account_id: Option<String> },
+    Claude { token: String, plan: Option<String> },
+    Antigravity { token: String },
     Done(AccountUsage),
 }
+
+/// The decryption key of Claude Desktop's safeStorage, read from the
+/// keychain at most once per lookup (macOS may ask the user to allow it).
+type KeyCache = Option<std::result::Result<[u8; 16], String>>;
 
 /// Usage of every saved account of `p`, in account order. `None` when the
 /// provider has no known usage service.
@@ -80,24 +98,27 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
     };
     let metas = store::list(ctx, &p.id)?;
     let active = store::active(ctx, &p.id)?;
+    let mut key: KeyCache = None;
     let queries: Vec<Query> = metas
         .iter()
-        .map(|meta| prepare(ctx, p, api, meta, active.as_deref()))
+        .map(|meta| prepare(ctx, p, api, meta, active.as_deref(), &mut key))
         .collect();
-    let url = ctx
-        .var("AIOM_CODEX_USAGE_URL")
-        .unwrap_or(CODEX_USAGE_URL)
-        .to_string();
+    let codex_url = ctx.var("AIOM_CODEX_USAGE_URL").unwrap_or(CODEX_USAGE_URL).to_string();
+    let claude_url = ctx.var("AIOM_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_USAGE_URL).to_string();
+    let code_assist_url = ctx.var("AIOM_CODE_ASSIST_URL").unwrap_or(CODE_ASSIST_URL).to_string();
     let results: Vec<AccountUsage> = std::thread::scope(|scope| {
         let handles: Vec<_> = queries
             .into_iter()
             .map(|query| {
-                let url = url.clone();
+                let (codex_url, claude_url) = (codex_url.clone(), claude_url.clone());
+                let code_assist_url = code_assist_url.clone();
                 scope.spawn(move || match query {
                     Query::Done(result) => result,
                     Query::Codex { token, account_id } => {
-                        codex(&url, &token, account_id.as_deref())
+                        codex(&codex_url, &token, account_id.as_deref())
                     }
+                    Query::Claude { token, plan } => claude(&claude_url, &token, plan),
+                    Query::Antigravity { token } => antigravity(&code_assist_url, &token),
                 })
             })
             .collect();
@@ -123,24 +144,319 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
     ))
 }
 
-fn prepare(ctx: &Ctx, p: &Provider, api: &UsageApi, meta: &Meta, active: Option<&str>) -> Query {
+fn no_login() -> Query {
+    Query::Done(AccountUsage::Unavailable {
+        reason: "no saved login".into(),
+    })
+}
+
+fn failed(error: impl Into<String>) -> Query {
+    Query::Done(AccountUsage::Failed { error: error.into() })
+}
+
+fn prepare(
+    ctx: &Ctx,
+    p: &Provider,
+    api: &UsageApi,
+    meta: &Meta,
+    active: Option<&str>,
+    key: &mut KeyCache,
+) -> Query {
+    let load = |artifact: &str| ops::account_artifact(ctx, p, meta, active, artifact);
+    let now = util::now_secs();
     match api {
-        UsageApi::Codex { artifact } => {
-            let data = match ops::account_artifact(ctx, p, meta, active, artifact) {
-                Ok(Some(data)) => data,
-                Ok(None) => {
-                    return Query::Done(AccountUsage::Unavailable {
-                        reason: "no saved login".into(),
-                    })
+        UsageApi::Codex { artifact } => match load(artifact) {
+            Ok(Some(data)) => codex_query(&data, now),
+            Ok(None) => no_login(),
+            Err(err) => failed(format!("{err:#}")),
+        },
+        UsageApi::ClaudeCode { artifacts } => {
+            // The keychain copy exists only where the keychain is used.
+            let present = artifacts.iter().filter(|id| p.artifacts.iter().any(|a| &a.id == *id));
+            for artifact in present {
+                match load(artifact) {
+                    Ok(Some(data)) => return claude_code_query(&data, now),
+                    Ok(None) => {}
+                    Err(err) => return failed(format!("{err:#}")),
                 }
-                Err(err) => {
-                    return Query::Done(AccountUsage::Failed {
-                        error: format!("{err:#}"),
-                    })
-                }
-            };
-            codex_query(&data, util::now_secs())
+            }
+            no_login()
         }
+        UsageApi::ClaudeDesktop {
+            artifact,
+            keychain_service,
+            keychain_account,
+        } => {
+            let data = match load(artifact) {
+                Ok(Some(data)) => data,
+                Ok(None) => return no_login(),
+                Err(err) => return failed(format!("{err:#}")),
+            };
+            let key = key.get_or_insert_with(|| safe_storage_key(ctx, keychain_service, keychain_account));
+            match key {
+                Ok(key) => claude_desktop_query(&data, key, now),
+                Err(err) => failed(err.clone()),
+            }
+        }
+        UsageApi::Antigravity { artifact } => {
+            // The login lives in the keychain, which exists only when aiom
+            // may use it.
+            if !p.artifacts.iter().any(|a| &a.id == artifact) {
+                return no_login();
+            }
+            match load(artifact) {
+                Ok(Some(data)) => antigravity_query(&data, now),
+                Ok(None) => no_login(),
+                Err(err) => failed(format!("{err:#}")),
+            }
+        }
+    }
+}
+
+/// Antigravity's keychain login: go-keyring text wrapping JSON with
+/// `token.access_token` and `token.expiry` (RFC 3339). Only a token that
+/// has not expired is used; Antigravity refreshes it in memory and writes
+/// the new one back to the keychain, so an expired one means the app has
+/// not run lately.
+fn antigravity_query(keychain_value: &[u8], now: u64) -> Query {
+    let Ok(text) = std::str::from_utf8(keychain_value) else {
+        return failed("the saved Antigravity login is not text");
+    };
+    let Some(json) = crate::provider::keychain_text(text).and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+        return failed("the saved Antigravity login is not valid JSON");
+    };
+    let Some(token) = json.pointer("/token/access_token").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+        return no_login();
+    };
+    let expired = json
+        .pointer("/token/expiry")
+        .and_then(Value::as_str)
+        .and_then(util::parse_utc)
+        .is_some_and(|exp| exp <= now);
+    if expired {
+        return Query::Done(AccountUsage::Expired);
+    }
+    Query::Antigravity { token: token.to_string() }
+}
+
+/// Pretty name for a Code Assist model id, e.g. `gemini-3-pro` -> `Gemini 3 Pro`.
+fn model_label(id: &str) -> String {
+    let base = id.rsplit('/').next().unwrap_or(id);
+    base.split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn antigravity(base_url: &str, token: &str) -> AccountUsage {
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("User-Agent", "aiom"),
+    ];
+    // First find the user's project, which the quota call needs.
+    let project = match util::http_post(
+        &format!("{base_url}:loadCodeAssist"),
+        &headers,
+        r#"{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}"#,
+        TIMEOUT_SECS,
+    ) {
+        Ok((200, body)) => serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|j| match j.get("cloudaicompanionProject") {
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::Object(o)) => o.get("id").and_then(Value::as_str).map(str::to_string),
+                _ => None,
+            }),
+        Ok((401, _)) => return AccountUsage::Expired,
+        Ok((code, _)) => return AccountUsage::Failed { error: format!("the usage service answered HTTP {code}") },
+        Err(err) => return AccountUsage::Failed { error: format!("{err:#}") },
+    };
+    let body = match &project {
+        Some(id) => format!("{{\"project\":{}}}", serde_json::Value::String(id.clone())),
+        None => "{}".into(),
+    };
+    match util::http_post(&format!("{base_url}:retrieveUserQuota"), &headers, &body, TIMEOUT_SECS) {
+        Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
+            Ok(json) => AccountUsage::Ok { usage: parse_antigravity(&json) },
+            Err(_) => AccountUsage::Failed { error: "the usage service answered with something other than JSON".into() },
+        },
+        Ok((401, _)) => AccountUsage::Expired,
+        Ok((code, _)) => AccountUsage::Failed { error: format!("the usage service answered HTTP {code}") },
+        Err(err) => AccountUsage::Failed { error: format!("{err:#}") },
+    }
+}
+
+pub fn parse_antigravity(json: &Value) -> Usage {
+    let windows: Vec<Window> = json["buckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let fraction = b["remainingFraction"].as_f64()?;
+            let model = b["modelId"].as_str()?;
+            Some(Window {
+                minutes: 0,
+                used_percent: ((1.0 - fraction) * 100.0).clamp(0.0, 100.0),
+                resets_at: b["resetTime"].as_str().and_then(util::parse_utc),
+                scope: Some(model_label(model)),
+            })
+        })
+        .collect();
+    Usage {
+        plan: None,
+        limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
+        windows,
+        reset_vouchers: None,
+    }
+}
+
+/// Electron's safeStorage key on macOS: PBKDF2-HMAC-SHA1 of the password
+/// kept in the keychain, salt "saltysalt", 1003 rounds, 16 bytes.
+fn safe_storage_key(ctx: &Ctx, service: &str, account: &str) -> std::result::Result<[u8; 16], String> {
+    let password = match ctx.secrets.get(service, account) {
+        Ok(Some(password)) => password,
+        Ok(None) => return Err(format!("could not read \"{service}\" from the keychain (not found, or access was not allowed)")),
+        Err(err) => return Err(format!("could not read \"{service}\" from the keychain: {err:#}")),
+    };
+    Ok(safe_storage_key_from(password.as_bytes()))
+}
+
+pub fn safe_storage_key_from(password: &[u8]) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, b"saltysalt", 1003, &mut key);
+    key
+}
+
+/// Decrypt a safeStorage value (`v10` + AES-128-CBC, IV of 16 spaces).
+pub fn safe_storage_decrypt(blob: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
+    let data = blob.strip_prefix(b"v10")?;
+    cbc::Decryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into())
+        .decrypt_padded_vec_mut::<Pkcs7>(data)
+        .ok()
+}
+
+/// Pick a token from Claude Desktop's token cache: one that may read the
+/// profile (the usage endpoint needs it) and has not expired, the
+/// longest-lived first.
+fn claude_desktop_query(snapshot: &[u8], key: &[u8; 16], now: u64) -> Query {
+    let Ok(Value::Object(stored)) = serde_json::from_slice::<Value>(snapshot) else {
+        return failed("the saved Claude login is not valid JSON");
+    };
+    let mut candidates = Vec::new();
+    for name in ["oauth:tokenCacheV2", "oauth:tokenCache"] {
+        let Some(blob) = stored.get(name).and_then(Value::as_str).and_then(util::b64url_decode) else {
+            continue;
+        };
+        let Some(plain) = safe_storage_decrypt(&blob, key) else {
+            return failed("could not decrypt the saved Claude login (was it saved on another Mac?)");
+        };
+        let Ok(Value::Object(cache)) = serde_json::from_slice::<Value>(&plain) else {
+            continue;
+        };
+        for (scopes, entry) in cache {
+            let Some(token) = entry["token"].as_str().filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            candidates.push((
+                scopes.contains("user:profile"),
+                entry["expiresAt"].as_u64().unwrap_or(u64::MAX),
+                token.to_string(),
+                entry["subscriptionType"].as_str().map(str::to_string),
+            ));
+        }
+    }
+    if candidates.is_empty() {
+        return no_login();
+    }
+    candidates.retain(|c| c.1 > now * 1000);
+    candidates.sort_by_key(|c| std::cmp::Reverse((c.0, c.1)));
+    match candidates.into_iter().next() {
+        Some((_, _, token, plan)) => Query::Claude { token, plan },
+        None => Query::Done(AccountUsage::Expired),
+    }
+}
+
+/// Claude Code's credentials: `{"claudeAiOauth": {"accessToken", "expiresAt" (ms), "subscriptionType"}}`.
+fn claude_code_query(credentials: &[u8], now: u64) -> Query {
+    let Ok(json) = serde_json::from_slice::<Value>(credentials) else {
+        return failed("the saved Claude Code login is not valid JSON");
+    };
+    let oauth = &json["claudeAiOauth"];
+    let Some(token) = oauth["accessToken"].as_str().filter(|t| !t.is_empty()) else {
+        return Query::Done(AccountUsage::Unavailable {
+            reason: "not a Claude subscription login (API key logins have no usage limits to show)".into(),
+        });
+    };
+    if oauth["expiresAt"].as_u64().is_some_and(|ms| ms <= now * 1000) {
+        return Query::Done(AccountUsage::Expired);
+    }
+    Query::Claude {
+        token: token.to_string(),
+        plan: oauth["subscriptionType"].as_str().map(str::to_string),
+    }
+}
+
+fn claude(url: &str, token: &str, plan: Option<String>) -> AccountUsage {
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("anthropic-beta", "oauth-2025-04-20"),
+        ("Accept", "application/json"),
+        ("User-Agent", "aiom"),
+    ];
+    match util::http_get(url, &headers, TIMEOUT_SECS) {
+        Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
+            Ok(json) => AccountUsage::Ok {
+                usage: parse_claude(&json, plan),
+            },
+            Err(_) => AccountUsage::Failed {
+                error: "the usage service answered with something other than JSON".into(),
+            },
+        },
+        Ok((401, _)) => AccountUsage::Expired,
+        Ok((code, _)) => AccountUsage::Failed {
+            error: format!("the usage service answered HTTP {code}"),
+        },
+        Err(err) => AccountUsage::Failed {
+            error: format!("{err:#}"),
+        },
+    }
+}
+
+pub fn parse_claude(json: &Value, plan: Option<String>) -> Usage {
+    let spec = [
+        ("five_hour", 300, None),
+        ("seven_day", 10_080, None),
+        ("seven_day_opus", 10_080, Some("Opus")),
+        ("seven_day_sonnet", 10_080, Some("Sonnet")),
+    ];
+    let windows: Vec<Window> = spec
+        .iter()
+        .filter_map(|(key, minutes, scope)| {
+            let w = json.get(*key).filter(|w| w.is_object())?;
+            Some(Window {
+                minutes: *minutes,
+                used_percent: w["utilization"].as_f64()?,
+                resets_at: w["resets_at"].as_str().and_then(util::parse_utc),
+                scope: scope.map(str::to_string),
+            })
+        })
+        .collect();
+    Usage {
+        plan,
+        limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
+        windows,
+        reset_vouchers: None,
     }
 }
 
@@ -183,9 +499,20 @@ fn codex(url: &str, token: &str, account_id: Option<&str>) -> AccountUsage {
     }
     match util::http_get(url, &headers, TIMEOUT_SECS) {
         Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
-            Ok(json) => AccountUsage::Ok {
-                usage: parse_codex(&json),
-            },
+            Ok(json) => {
+                let mut usage = parse_codex(&json);
+                if let Some(v) = usage.reset_vouchers.as_mut().filter(|v| v.available > 0) {
+                    // The usage answer only counts vouchers; their expiry
+                    // comes from the voucher list. Best effort.
+                    let list = url.rsplit_once('/').map(|(base, _)| format!("{base}/rate-limit-reset-credits"));
+                    if let Some(Ok((200, body))) = list.map(|u| util::http_get(&u, &headers, TIMEOUT_SECS)) {
+                        if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                            v.expires = voucher_expiry(&json);
+                        }
+                    }
+                }
+                AccountUsage::Ok { usage }
+            }
             Err(_) => AccountUsage::Failed {
                 error: "the usage service answered with something other than JSON".into(),
             },
@@ -210,6 +537,7 @@ pub fn parse_codex(json: &Value) -> Usage {
                 minutes: w["limit_window_seconds"].as_u64()? / 60,
                 used_percent: w["used_percent"].as_f64()?,
                 resets_at: w["reset_at"].as_u64(),
+                scope: None,
             })
         })
         .collect();
@@ -221,13 +549,28 @@ pub fn parse_codex(json: &Value) -> Usage {
         reset_vouchers: credits["available_count"].as_u64().map(|available| Vouchers {
             available,
             usable_now: credits["applicable_available_count"].as_u64().unwrap_or(0),
+            expires: Vec::new(),
         }),
     }
+}
+
+/// Expiry times of the available vouchers in a voucher list, soonest first.
+pub fn voucher_expiry(json: &Value) -> Vec<u64> {
+    let mut expires: Vec<u64> = json["credits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["status"] == "available")
+        .filter_map(|c| util::parse_utc(c["expires_at"].as_str()?))
+        .collect();
+    expires.sort_unstable();
+    expires
 }
 
 /// "5h", "week", "30d": a short name for a window length.
 pub fn window_name(minutes: u64) -> String {
     match minutes {
+        0 => String::new(),
         10_080 => "week".into(),
         m if m % 1440 == 0 => format!("{}d", m / 1440),
         m if m % 60 == 0 => format!("{}h", m / 60),
@@ -268,14 +611,17 @@ mod tests {
             },
             "rate_limit_reset_credits": {"available_count": 3, "applicable_available_count": 1}
         }));
-        assert_eq!(usage.reset_vouchers, Some(Vouchers { available: 3, usable_now: 1 }));
+        assert_eq!(
+            usage.reset_vouchers,
+            Some(Vouchers { available: 3, usable_now: 1, expires: Vec::new() })
+        );
         assert_eq!(usage.plan.as_deref(), Some("plus"));
         assert!(usage.limit_reached);
         assert_eq!(
             usage.windows,
             [
-                Window { minutes: 300, used_percent: 12.0, resets_at: Some(100) },
-                Window { minutes: 10_080, used_percent: 100.0, resets_at: Some(200) },
+                Window { minutes: 300, used_percent: 12.0, resets_at: Some(100), scope: None },
+                Window { minutes: 10_080, used_percent: 100.0, resets_at: Some(200), scope: None },
             ]
         );
         let empty = parse_codex(&json!({"plan_type": "free", "rate_limit": {"secondary_window": null}}));
@@ -293,6 +639,94 @@ mod tests {
             codex_query(key.as_bytes(), 0),
             Query::Done(AccountUsage::Unavailable { .. })
         ));
+    }
+
+    #[test]
+    fn reads_voucher_expiry() {
+        let list = json!({"credits": [
+            {"status": "available", "expires_at": "2026-12-12T21:49:57.693151Z"},
+            {"status": "redeemed", "expires_at": "2026-11-25T00:00:00Z"},
+            {"status": "available", "expires_at": "2026-11-30T20:19:03.889859Z"},
+            {"status": "available", "expires_at": "not a time"}
+        ]});
+        assert_eq!(voucher_expiry(&list), [1_796_069_943, 1_797_112_197]);
+        assert_eq!(util::parse_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(util::parse_utc("2026-11-30T20:19:03+08:00"), None);
+    }
+
+    #[test]
+    fn parses_the_claude_answer() {
+        let usage = parse_claude(
+            &json!({
+                "five_hour": {"utilization": 50.0, "resets_at": "1970-01-01T01:00:00.44+00:00"},
+                "seven_day": {"utilization": 100.0, "resets_at": "1970-01-02T00:00:00Z"},
+                "seven_day_opus": null,
+                "seven_day_sonnet": {"utilization": 3.5, "resets_at": null}
+            }),
+            Some("pro".into()),
+        );
+        assert_eq!(usage.plan.as_deref(), Some("pro"));
+        assert!(usage.limit_reached);
+        assert_eq!(
+            usage.windows,
+            [
+                Window { minutes: 300, used_percent: 50.0, resets_at: Some(3600), scope: None },
+                Window { minutes: 10_080, used_percent: 100.0, resets_at: Some(86_400), scope: None },
+                Window { minutes: 10_080, used_percent: 3.5, resets_at: None, scope: Some("Sonnet".into()) },
+            ]
+        );
+    }
+
+    fn encrypt(plain: &[u8], key: &[u8; 16]) -> String {
+        use aes::cipher::BlockEncryptMut;
+        let mut blob = b"v10".to_vec();
+        blob.extend(
+            cbc::Encryptor::<aes::Aes128>::new(key.into(), &[b' '; 16].into())
+                .encrypt_padded_vec_mut::<Pkcs7>(plain),
+        );
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in blob.chunks(3) {
+            let n = chunk.iter().fold(0u32, |n, &b| (n << 8) | b as u32) << (8 * (3 - chunk.len()));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() { T[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn picks_a_live_profile_token_from_the_desktop_cache() {
+        let key = safe_storage_key_from(b"peanuts");
+        let cache = json!({
+            "acct:a|o:c:https://api.anthropic.com:user:inference": {"token": "infer", "expiresAt": 9_000_000, "subscriptionType": "pro"},
+            "acct:a|o:c:https://api.anthropic.com:user:profile": {"token": "old", "expiresAt": 1_000, "subscriptionType": "pro"},
+            "acct:a|o:c:https://api.anthropic.com:user:inference user:profile": {"token": "good", "expiresAt": 5_000_000, "subscriptionType": "max"}
+        });
+        let snapshot = json!({"oauth:tokenCacheV2": encrypt(cache.to_string().as_bytes(), &key)}).to_string();
+        match claude_desktop_query(snapshot.as_bytes(), &key, 2) {
+            Query::Claude { token, plan } => {
+                assert_eq!(token, "good");
+                assert_eq!(plan.as_deref(), Some("max"));
+            }
+            _ => panic!("expected a query"),
+        }
+        assert!(matches!(
+            claude_desktop_query(snapshot.as_bytes(), &key, 10_000),
+            Query::Done(AccountUsage::Expired)
+        ));
+        let other = safe_storage_key_from(b"another mac");
+        assert!(matches!(
+            claude_desktop_query(snapshot.as_bytes(), &other, 2),
+            Query::Done(AccountUsage::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn claude_code_credentials() {
+        let creds = json!({"claudeAiOauth": {"accessToken": "t", "expiresAt": 5_000, "subscriptionType": "max"}}).to_string();
+        assert!(matches!(claude_code_query(creds.as_bytes(), 4), Query::Claude { .. }));
+        assert!(matches!(claude_code_query(creds.as_bytes(), 5), Query::Done(AccountUsage::Expired)));
     }
 
     #[test]
