@@ -70,7 +70,7 @@ xAI 的 Grok Bot 桌面 App（Anysphere 製作的 Electron App，bundle id `com.
 
 - **管理的內容**：`~/Library/Application Support/Grok Bot/` 底下 `sand-secrets.json` 的 `cursor-accounts`（登入 token）、目前帳號的 `account-slot`、`gateway-descriptor.json`、`Cookies`，以及 `~/.grokbot/` 的 `settings.json` 帳號範圍欄位與 `local-exec-daemon-credential.json`。
 - **不會動**：`sand-secrets.json` 裡的機器 ID 與本機加密金鑰（這台 Mac 對 Grok Bot 而言一直是同一台裝置），以及各帳號自己的對話與設定。
-- 帳號以 Grok Bot 的帳號 ID（`grok|user_…`）辨識；信箱存在加密資料裡，AIOM 不解密，所以自動存的帳號會叫「account」，可以自己改名。
+- 帳號以 Grok Bot 的帳號 ID（`grok|user_…`）辨識，畫面上顯示**信箱**：信箱在 Grok Bot 以這台 Mac 鑰匙圈「Grok Bot Safe Storage」加密的帳號資料裡，AIOM 在記憶體中解開來讀（未使用中的帳號從存檔讀，只讀不改）。**第一次時 macOS 可能會詢問 `security` 能否存取「Grok Bot Safe Storage」**，按「允許」即可；拒絕的話只是改顯示帳號 ID。
 - Grok Bot 的 Computer Use 服務是獨立程式，切換時不會被關閉。
 
 ### Codex App（ChatGPT.app）

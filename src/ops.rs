@@ -656,7 +656,7 @@ pub fn backfill_label(ctx: &Ctx, p: &Provider, name: &str) -> Result<Option<Stri
         return Ok(None);
     };
     let loc = store::profile_loc(ctx, &p.id, name);
-    let label = p.saved_label(&identity, |id| {
+    let label = p.saved_label(ctx, &identity, |id| {
         let art = p.artifacts.iter().find(|a| a.id == id)?;
         snap_get(ctx, &loc, art).ok().flatten()
     });

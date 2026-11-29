@@ -1375,3 +1375,65 @@ fn grok_bot_usage_without_a_cache_says_so() {
     let reports = aiom::usage::accounts(&ctx, &bot).unwrap().unwrap();
     assert!(matches!(reports[0].usage, AccountUsage::Unavailable { .. }));
 }
+
+/// Encrypt like Electron's safeStorage on macOS and base64 the result.
+fn safe_storage_encrypt(plain: &[u8], password: &str) -> String {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    let key = aiom::usage::safe_storage_key_from(password.as_bytes());
+    let mut blob = b"v10".to_vec();
+    blob.extend(
+        cbc::Encryptor::<aes::Aes128>::new(&key.into(), &[b' '; 16].into()).encrypt_padded_vec_mut::<Pkcs7>(plain),
+    );
+    b64(&blob)
+}
+
+/// Give the live Grok Bot login a real encrypted profile for `email`.
+fn grok_bot_profile(home: &Path, email: &str) {
+    let path = grok_bot_dir(home).join("sand-secrets.json");
+    let mut secrets = read(&path);
+    let mut accounts: Value = serde_json::from_str(secrets["cursor-accounts"].as_str().unwrap()).unwrap();
+    let active = accounts["active"].as_str().unwrap().to_string();
+    let profile = json!({"id": "u1", "email": email, "name": "Someone"}).to_string();
+    accounts["accounts"][&active]["cursor-account-profile"] = json!(safe_storage_encrypt(profile.as_bytes(), "bot-pw"));
+    secrets["cursor-accounts"] = json!(accounts.to_string());
+    write(&path, &secrets);
+}
+
+#[test]
+fn grok_bot_shows_the_email_from_its_encrypted_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let ctx = Ctx::for_test(home, false);
+    ctx.secrets.set("Grok Bot Safe Storage", "Grok Bot Key", "bot-pw").unwrap();
+    let bot = get(&ctx, "grok-bot");
+
+    grok_bot_login(home, "alice", 1.0);
+    grok_bot_profile(home, "alice@x.io");
+    assert_eq!(bot.live_label(&ctx).as_deref(), Some("alice@x.io"));
+    let a = ops::adopt(&ctx, &bot).unwrap().unwrap();
+    assert_eq!(a.name, "alice", "named after the email");
+    assert_eq!(a.label.as_deref(), Some("alice@x.io"));
+    assert_eq!(a.identity.as_deref(), Some("grok|user_alice"), "still told apart by the account id");
+
+    // An account saved before emails were read gets its email from its
+    // snapshot, while another account is live.
+    grok_bot_login(home, "bob", 1.0);
+    grok_bot_profile(home, "bob@x.io");
+    ops::save(&ctx, &bot, "bob", false, None).unwrap();
+    let mut meta = store::load_meta(&ctx, "grok-bot", "alice").unwrap().unwrap();
+    meta.label = None;
+    store::save_meta(&ctx, &meta).unwrap();
+    assert_eq!(ops::backfill_label(&ctx, &bot, "alice").unwrap().as_deref(), Some("alice@x.io"));
+}
+
+#[test]
+fn grok_bot_without_its_keychain_key_shows_no_email() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let ctx = Ctx::for_test(home, false);
+    let bot = get(&ctx, "grok-bot");
+    grok_bot_login(home, "carol", 1.0);
+    grok_bot_profile(home, "carol@x.io");
+    assert_eq!(bot.live_label(&ctx), None);
+    assert_eq!(bot.live_identity(&ctx).as_deref(), Some("grok|user_carol"));
+}

@@ -108,6 +108,15 @@ pub enum IdentitySource {
     /// A string at `key` inside the first object-valued entry of a JSON
     /// file whose top-level keys vary (Grok keys its login by issuer).
     JsonAnyChild { path: PathBuf, key: String },
+    /// The email in Grok Bot's account profile: `cursor-accounts` in the
+    /// JSON file `path` names the active account, whose profile Electron's
+    /// safeStorage encrypted with the key kept in the keychain item
+    /// `service` / `account`.
+    GrokBotEmail {
+        path: PathBuf,
+        service: String,
+        account: String,
+    },
     /// A string at a dotted key of JSON kept in a keychain item. Values that
     /// go-keyring wrote as `go-keyring-base64:…` are decoded first.
     KeychainJson {
@@ -129,6 +138,9 @@ pub fn keychain_text(raw: &str) -> Option<String> {
 impl IdentitySource {
     fn resolve(&self, ctx: &Ctx) -> Option<String> {
         let (path, key) = match self {
+            IdentitySource::GrokBotEmail { path, service, account } => {
+                return grok_bot_email(ctx, &fs::read(path).ok()?, service, account);
+            }
             IdentitySource::JsonAnyChild { path, key } => {
                 let root: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
                 return root.as_object()?.values().find_map(|child| {
@@ -171,7 +183,8 @@ impl IdentitySource {
             IdentitySource::Present { label, .. } => Some(label.clone()),
             IdentitySource::CachedEmail { .. }
             | IdentitySource::KeychainJson { .. }
-            | IdentitySource::JsonAnyChild { .. } => {
+            | IdentitySource::JsonAnyChild { .. }
+            | IdentitySource::GrokBotEmail { .. } => {
                 unreachable!("returned above")
             }
         }
@@ -287,10 +300,17 @@ impl Provider {
     /// is the saved account's identity.
     pub fn saved_label(
         &self,
+        ctx: &Ctx,
         identity: &str,
         snapshot: impl Fn(&str) -> Option<Vec<u8>>,
     ) -> Option<String> {
         self.label.iter().find_map(|source| {
+            if let IdentitySource::GrokBotEmail { path, service, account } = source {
+                let artifact = self.artifacts.iter().find(|a| {
+                    matches!(&a.kind, crate::artifact::Kind::JsonKeys { path: p, .. } if p == path)
+                })?;
+                return grok_bot_email(ctx, &snapshot(&artifact.id)?, service, account);
+            }
             let IdentitySource::CachedEmail { dir, .. } = source else {
                 return None;
             };
@@ -578,6 +598,47 @@ fn antigravity(ctx: &Ctx) -> Provider {
     }
 }
 
+/// Electron safeStorage keys read from the keychain, once per process for
+/// each item (macOS may ask the user each time it is read). A refused or
+/// missing item is remembered too, so the user is not asked again.
+fn safe_storage_key_cached(ctx: &Ctx, service: &str, account: &str) -> Option<[u8; 16]> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KEYS: OnceLock<Mutex<HashMap<(PathBuf, String, String), Option<[u8; 16]>>>> = OnceLock::new();
+    let slot = (ctx.home.clone(), service.to_string(), account.to_string());
+    let mut keys = KEYS.get_or_init(Default::default).lock().ok()?;
+    *keys.entry(slot).or_insert_with(|| {
+        let password = ctx.secrets.get(service, account).ok()??;
+        Some(crate::usage::safe_storage_key_from(password.as_bytes()))
+    })
+}
+
+/// The first thing in `bytes` that looks like an email address.
+pub fn find_email(bytes: &[u8]) -> Option<String> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-');
+    bytes.iter().enumerate().filter(|(_, &b)| b == b'@').find_map(|(at, _)| {
+        let start = (0..at).rev().take_while(|&i| ok(bytes[i])).last()?;
+        let end = (at + 1..bytes.len()).take_while(|&i| ok(bytes[i])).last()? + 1;
+        let email = std::str::from_utf8(&bytes[start..end]).ok()?.trim_matches('.');
+        let (local, domain) = email.split_once('@')?;
+        (!local.is_empty() && domain.contains('.') && !domain.ends_with('.')).then(|| email.to_string())
+    })
+}
+
+/// The email of the active account in a JSON file holding Grok Bot's
+/// `cursor-accounts` (the live `sand-secrets.json` or a saved snapshot).
+fn grok_bot_email(ctx: &Ctx, json: &[u8], service: &str, account: &str) -> Option<String> {
+    let root: Value = serde_json::from_slice(json).ok()?;
+    let accounts: Value = serde_json::from_str(root.get("cursor-accounts")?.as_str()?).ok()?;
+    let active = accounts.get("active")?.as_str()?;
+    let profile = accounts
+        .pointer(&format!("/accounts/{active}/cursor-account-profile"))?
+        .as_str()?;
+    let blob = crate::util::b64url_decode(profile)?;
+    let key = safe_storage_key_cached(ctx, service, account)?;
+    find_email(&crate::usage::safe_storage_decrypt(&blob, &key)?)
+}
+
 /// RFC 4648 base32 in lower case without padding, as Grok Bot names the
 /// files of its persistence folder.
 pub fn base32_lower(bytes: &[u8]) -> String {
@@ -648,7 +709,11 @@ fn grok_bot(ctx: &Ctx) -> Provider {
             ),
         ],
         identity: vec![json_string(&slot, "value")],
-        label: Vec::new(),
+        label: vec![IdentitySource::GrokBotEmail {
+            path: dir.join("sand-secrets.json"),
+            service: "Grok Bot Safe Storage".into(),
+            account: "Grok Bot Key".into(),
+        }],
         usage: Some(UsageApi::GrokBotCache { dir: persistence }),
         builtin: true,
     }
@@ -1040,6 +1105,13 @@ pub fn find<'a>(providers: &'a [Provider], query: &str) -> Result<&'a Provider> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_an_email_among_other_bytes() {
+        assert_eq!(find_email(b"\x01{\"email\":\"me.x+1@mail.example.com\"}").as_deref(), Some("me.x+1@mail.example.com"));
+        assert_eq!(find_email(b"@@ not@this but@here.io").as_deref(), Some("but@here.io"));
+        assert_eq!(find_email(b"no address @ all"), None);
+    }
+
     use super::*;
     use crate::artifact::Kind;
 
