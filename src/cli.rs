@@ -355,7 +355,16 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
                         })
                         .collect();
                     let colour = if usage.limit_reached { Some("31") } else { None };
-                    let text = if windows.is_empty() { "no limits reported".into() } else { windows.join("; ") };
+                    let mut text = if windows.is_empty() { "no limits reported".into() } else { windows.join("; ") };
+                    if let Some(at) = usage.as_of {
+                        let ago = now.saturating_sub(at);
+                        let ago = match ago {
+                            a if a < 3600 => format!("{}m", (a / 60).max(1)),
+                            a if a < 86_400 => format!("{}h", a / 3600),
+                            a => format!("{}d", a / 86_400),
+                        };
+                        text.push_str(&format!(" (cached {ago} ago)"));
+                    }
                     row.push((text, colour));
                     row.push(match &usage.reset_vouchers {
                         Some(v) if v.available > 0 => {
@@ -410,7 +419,7 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
         }
     }
     if !shown && !explicit {
-        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, gemini, grok).");
+        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, gemini, grok, grok-bot).");
     }
     Ok(())
 }

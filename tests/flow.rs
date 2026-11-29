@@ -1235,3 +1235,143 @@ fn grok_usage_skips_an_expired_login() {
     let reports = usage::accounts(&ctx, &grok).unwrap().unwrap();
     assert_eq!(reports[0].usage, AccountUsage::Expired);
 }
+
+// ---- Grok Bot (desktop app) --------------------------------------------------
+
+const GROK_BOT_BUNDLE: &str = "com.anysphere.sand";
+
+fn grok_bot_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Grok Bot")
+}
+
+fn grok_bot_persistence(home: &Path) -> PathBuf {
+    grok_bot_dir(home).join("sand-client-persistence")
+}
+
+/// Sign Grok Bot in as `who`, laid out the way the app stores it.
+fn grok_bot_login(home: &Path, who: &str, percent: f64) {
+    let dir = grok_bot_dir(home);
+    let scope = format!("scope-{who}");
+    let mut secrets = fs::read_to_string(dir.join("sand-secrets.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({"version": 1, "cursor-machine-id": "djEw-machine", "local-exec-file-key": "djEw-key"}));
+    let accounts = json!({"active": scope, "accounts": {scope.clone(): {
+        "cursor-access-token": format!("at-{who}"), "cursor-refresh-token": format!("rt-{who}"), "cursor-account-profile": "djEw-profile"
+    }}});
+    secrets["cursor-accounts"] = json!(accounts.to_string());
+    write(&dir.join("sand-secrets.json"), &secrets);
+    write(&dir.join("gateway-descriptor.json"), &json!({"version": 4, "entries": {scope.clone(): {"encrypted": format!("gw-{who}")}}}));
+    fs::write(dir.join("Cookies"), format!("cookies of {who}")).unwrap();
+    let persistence = grok_bot_persistence(home);
+    let id = format!("grok|user_{who}");
+    write(
+        &aiom::provider::grok_bot_slice(&persistence, "sand.client.slice.client-meta.account-slot"),
+        &json!({"schemaVersion": 1, "value": id}),
+    );
+    write(
+        &aiom::provider::grok_bot_slice(
+            &persistence,
+            &format!("sand.client.slice.account.grok%7Cuser_{who}.weekly-usage.cache"),
+        ),
+        &json!({"schemaVersion": 3, "value": {"kind": "present", "reading": {
+            "usage": {"percentUsed": percent, "nextResetMs": 1_800_000_000_000u64, "wouldRefuseSend": percent >= 100.0, "unifiedPlanName": "Premium"},
+            "readAtMs": 1_790_000_000_000u64
+        }}}),
+    );
+    let dot = home.join(".grokbot");
+    let mut settings = fs::read_to_string(dot.join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({"autoUpdateWhenIdle": true}));
+    settings["activeAccountScope"] = json!(scope);
+    settings["hasSeenOnboardingAccountScope"] = json!(scope);
+    write(&dot.join("settings.json"), &settings);
+    fs::write(dot.join("local-exec-daemon-credential.json"), format!("{{\"sandSealedFile\":1,\"data\":\"cred-{who}\"}}")).unwrap();
+}
+
+fn grok_bot_live(home: &Path) -> String {
+    let dir = grok_bot_dir(home);
+    let secrets = read(&dir.join("sand-secrets.json"));
+    let accounts: Value = serde_json::from_str(secrets["cursor-accounts"].as_str().unwrap()).unwrap();
+    let who = accounts["active"].as_str().unwrap().trim_start_matches("scope-").to_string();
+    assert_eq!(secrets["cursor-machine-id"], "djEw-machine", "the device id is never swapped");
+    assert_eq!(fs::read_to_string(dir.join("Cookies")).unwrap(), format!("cookies of {who}"));
+    assert_eq!(read(&home.join(".grokbot/settings.json"))["activeAccountScope"], format!("scope-{who}"));
+    assert!(fs::read_to_string(home.join(".grokbot/local-exec-daemon-credential.json")).unwrap().contains(&format!("cred-{who}")));
+    who
+}
+
+#[test]
+fn grok_bot_slice_names_match_the_app() {
+    let dir = Path::new("/p");
+    // Seen on a real install.
+    assert_eq!(
+        aiom::provider::grok_bot_slice(dir, "sand.client.slice.client-meta.account-slot"),
+        dir.join("onqw4zbomnwgszlooqxhg3djmnss4y3mnfsw45bnnvsxiyjomfrwg33vnz2c243mn52a.blob")
+    );
+}
+
+#[test]
+fn grok_bot_switch_swaps_the_login_but_keeps_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    let apps = FakeApps::default();
+    apps.running.set(true);
+    ctx.apps = Box::new(apps);
+    let bot = get(&ctx, "grok-bot");
+    assert!(bot.login_in_app());
+
+    grok_bot_login(home, "alice", 10.0);
+    assert_eq!(bot.live_identity(&ctx).as_deref(), Some("grok|user_alice"));
+    ops::save(&ctx, &bot, "alice", false, None).unwrap();
+    grok_bot_login(home, "bob", 100.0);
+    ops::save(&ctx, &bot, "bob", false, None).unwrap();
+    assert!(ctx.apps.log().is_empty(), "saving never closes the app");
+
+    // The app changes an unrelated setting meanwhile.
+    let mut settings = read(&home.join(".grokbot/settings.json"));
+    settings["autoUpdateWhenIdle"] = json!(false);
+    write(&home.join(".grokbot/settings.json"), &settings);
+
+    let report = ops::switch(&ctx, &bot, "alice", false).unwrap();
+    assert_eq!(ctx.apps.log(), [format!("quit {GROK_BOT_BUNDLE}"), format!("launch {GROK_BOT_BUNDLE}")]);
+    assert_eq!(report.restarted_app.as_deref(), Some("Grok Bot"));
+    assert_eq!(grok_bot_live(home), "alice");
+    assert_eq!(read(&home.join(".grokbot/settings.json"))["autoUpdateWhenIdle"], false);
+
+    // Both accounts' usage comes from the app's per-account cache.
+    let reports = aiom::usage::accounts(&ctx, &bot).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let aiom::usage::AccountUsage::Ok { usage: a } = by("alice") else { panic!() };
+    assert_eq!(a.windows[0].used_percent, 10.0);
+    assert_eq!(a.plan.as_deref(), Some("Premium"));
+    assert_eq!(a.as_of, Some(1_790_000_000));
+    let aiom::usage::AccountUsage::Ok { usage: b } = by("bob") else { panic!() };
+    assert!(b.limit_reached);
+
+    ops::switch(&ctx, &bot, "bob", false).unwrap();
+    assert_eq!(grok_bot_live(home), "bob");
+
+    // Logging out for a new account keeps the device's machine id.
+    ops::app_logout(&ctx, &bot, Some("carol")).unwrap();
+    let secrets = read(&grok_bot_dir(home).join("sand-secrets.json"));
+    assert!(secrets.get("cursor-accounts").is_none());
+    assert_eq!(secrets["cursor-machine-id"], "djEw-machine");
+}
+
+#[test]
+fn grok_bot_usage_without_a_cache_says_so() {
+    use aiom::usage::AccountUsage;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let ctx = Ctx::for_test(home, false);
+    let bot = get(&ctx, "grok-bot");
+    grok_bot_login(home, "dave", 5.0);
+    ops::save(&ctx, &bot, "dave", false, None).unwrap();
+    fs::remove_dir_all(grok_bot_persistence(home)).unwrap();
+    fs::create_dir_all(grok_bot_persistence(home)).unwrap();
+    let reports = aiom::usage::accounts(&ctx, &bot).unwrap().unwrap();
+    assert!(matches!(reports[0].usage, AccountUsage::Unavailable { .. }));
+}

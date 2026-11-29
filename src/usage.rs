@@ -46,6 +46,10 @@ pub struct Usage {
     /// Rate-limit reset vouchers the account holds: each one resets a used
     /// up limit once (redeemed in the Codex app).
     pub reset_vouchers: Option<Vouchers>,
+    /// When the figures were read, for figures an app cached earlier
+    /// rather than ones just asked from the service (Unix seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -226,6 +230,10 @@ fn prepare(
             }
             no_login()
         }
+        UsageApi::GrokBotCache { dir } => match &meta.identity {
+            Some(id) => Query::Done(grok_bot_cached(dir, id, now)),
+            None => no_login(),
+        },
         UsageApi::Grok { artifact } => match load(artifact) {
             Ok(Some(data)) => grok_query(&data, now),
             Ok(None) => no_login(),
@@ -261,6 +269,59 @@ fn gemini_cli_query(creds: &[u8], now: u64) -> Query {
         return Query::Done(AccountUsage::Expired);
     }
     Query::CodeAssist { token: token.to_string() }
+}
+
+/// Grok Bot's own cache of an account's weekly usage, kept per account
+/// while other accounts are active. Offline: nothing is asked of a service.
+fn grok_bot_cached(dir: &std::path::Path, account: &str, now: u64) -> AccountUsage {
+    let id: String = account
+        .bytes()
+        .map(|b| match b {
+            b'|' => "%7C".to_string(),
+            _ => (b as char).to_string(),
+        })
+        .collect();
+    let path = crate::provider::grok_bot_slice(dir, &format!("sand.client.slice.account.{id}.weekly-usage.cache"));
+    let Some(json) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return AccountUsage::Unavailable {
+            reason: "Grok Bot has not cached this account's usage yet; open Grok Bot with it once".into(),
+        };
+    };
+    parse_grok_bot(&json, now)
+}
+
+pub fn parse_grok_bot(json: &Value, _now: u64) -> AccountUsage {
+    let value = &json["value"];
+    if value["kind"] != "present" {
+        return AccountUsage::Unavailable {
+            reason: "Grok Bot has no usage reading for this account".into(),
+        };
+    }
+    let usage = &value["reading"]["usage"];
+    let Some(percent) = usage["percentUsed"].as_f64() else {
+        return AccountUsage::Unavailable {
+            reason: "Grok Bot's usage cache has no percentage".into(),
+        };
+    };
+    let percent = percent.clamp(0.0, 100.0);
+    let refuses = usage["wouldRefuseSend"].as_bool().unwrap_or(false);
+    AccountUsage::Ok {
+        usage: Usage {
+            plan: usage["unifiedPlanName"]
+                .as_str()
+                .or_else(|| usage["grokPlanLabel"].as_str())
+                .map(str::to_string),
+            windows: vec![Window {
+                minutes: 10_080,
+                used_percent: percent,
+                resets_at: usage["nextResetMs"].as_u64().map(|ms| ms / 1000),
+                scope: None,
+            }],
+            limit_reached: refuses || percent >= 100.0,
+            reset_vouchers: None,
+            as_of: value["reading"]["readAtMs"].as_u64().map(|ms| ms / 1000),
+        },
+    }
 }
 
 /// Grok's `auth.json`: `{"<issuer>::<client>": {"key": …, "expires_at": …}}`.
@@ -325,6 +386,7 @@ pub fn parse_grok(json: &Value) -> Usage {
         limit_reached: cap > 0.0 && used >= cap,
         windows,
         reset_vouchers: None,
+        as_of: None,
     }
 }
 
@@ -486,6 +548,7 @@ pub fn parse_antigravity(json: &Value) -> Usage {
         limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
         windows,
         reset_vouchers: None,
+        as_of: None,
     }
 }
 
@@ -626,6 +689,7 @@ pub fn parse_claude(json: &Value, plan: Option<String>) -> Usage {
         limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
         windows,
         reset_vouchers: None,
+        as_of: None,
     }
 }
 
@@ -720,6 +784,7 @@ pub fn parse_codex(json: &Value) -> Usage {
             usable_now: credits["applicable_available_count"].as_u64().unwrap_or(0),
             expires: Vec::new(),
         }),
+        as_of: None,
     }
 }
 

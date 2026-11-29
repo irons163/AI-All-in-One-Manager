@@ -64,6 +64,15 @@ Google 的 Antigravity 是另一個 provider，和 Gemini CLI 的登入彼此獨
 - **管理的內容**：Keychain 的 `gemini` / `antigravity` 項目（Antigravity 的 Google 登入，帳號以其中的信箱辨識），以及 `~/Library/Application Support/Antigravity/` 底下 `app_storage.json` 的上次登入名稱欄位與 `credential-user-scope`。對話、專案與其他設定都不會動。
 - 這個 provider 需要 Keychain；設定 `AIOM_NO_KEYCHAIN` 時不會管理任何東西。
 
+### Grok Bot（`grok-bot`）
+
+xAI 的 Grok Bot 桌面 App（Anysphere 製作的 Electron App，bundle id `com.anysphere.sand`）是另一個 provider，和 Grok CLI 的登入彼此獨立。做法和 Claude 桌面 App 相同：切換時先關閉 Grok Bot、換好登入再重開；「登入新帳號」在 Grok Bot 裡進行。
+
+- **管理的內容**：`~/Library/Application Support/Grok Bot/` 底下 `sand-secrets.json` 的 `cursor-accounts`（登入 token）、目前帳號的 `account-slot`、`gateway-descriptor.json`、`Cookies`，以及 `~/.grokbot/` 的 `settings.json` 帳號範圍欄位與 `local-exec-daemon-credential.json`。
+- **不會動**：`sand-secrets.json` 裡的機器 ID 與本機加密金鑰（這台 Mac 對 Grok Bot 而言一直是同一台裝置），以及各帳號自己的對話與設定。
+- 帳號以 Grok Bot 的帳號 ID（`grok|user_…`）辨識；信箱存在加密資料裡，AIOM 不解密，所以自動存的帳號會叫「account」，可以自己改名。
+- Grok Bot 的 Computer Use 服務是獨立程式，切換時不會被關閉。
+
 ### Codex App（ChatGPT.app）
 
 OpenAI 的 Codex 桌面 App（安裝後叫 **ChatGPT.app**，舊版叫 Codex.app）和 Codex CLI 共用 `~/.codex/auth.json`，並在執行中把登入留在記憶體。所以 Codex App 開著時，AIOM 切換 `codex` 帳號或用 `codex login` 登入新帳號，都會先正常關閉它，換好登入後再自動重新開啟；App 沒開就不會去開它。App 裡進行中的工作會被中斷，AIOM 會先跳出確認。第一次 macOS 會詢問是否允許 AIOM（或從終端機登入時的「終端機」）控制 ChatGPT，請按允許。在終端機裡執行中的 `codex` 工作階段仍要自己重新啟動。
@@ -151,6 +160,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | `antigravity` | Antigravity 桌面 App 的登入（見上方「Antigravity」），切換時會關閉並重新開啟 Antigravity | — |
 | `gemini` | `~/.gemini/oauth_creds.json`、`google_accounts.json`、`.env`、`settings.json` 裡的認證方式欄位；macOS 另含 Keychain 的 `gemini-cli-oauth` | `GEMINI_CLI_HOME` |
 | `grok` | `~/.grok/auth.json` | `GROK_HOME` |
+| `grok-bot` | Grok Bot 桌面 App 的登入（見上方「Grok Bot」），切換時會關閉並重新開啟 Grok Bot | — |
 | `opencode` | `~/.local/share/opencode/auth.json` | `XDG_DATA_HOME` |
 
 執行 `aiom providers` 可以看到在你的機器上實際解析出的路徑，以及每一項目前是否存在。
@@ -191,7 +201,7 @@ jwt_claim = "email"          # 省略 jwt_claim 則直接取該欄位的字串
 
 ## 使用額度
 
-AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Gemini CLI** 與 **Grok CLI**。
+AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Gemini CLI**、**Grok CLI** 與 **Grok Bot**。
 
 **Codex**：5 小時與每週額度——已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**、各自何時到期（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
 
@@ -203,6 +213,8 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 **Gemini CLI**：和 Antigravity 同一個 Google 後端，顯示每個模型的剩餘額度與方案；同樣**只在 `oauth_creds.json` 的 token 還沒過期時才查**（Gemini CLI 執行時會更新並寫回）。注意：Google 已停止讓個人帳號透過 Gemini CLI 使用免費方案，這類帳號會直接顯示 Google 的說明（請改用 Antigravity），沒有額度可查。
 
 **Grok CLI**：顯示 Grok `/usage` 的資料，向 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` 查詢。Grok 只回報每週計費週期與按量付費的用量，**不提供 SuperGrok 方案本身用了多少**；有設按量付費上限時顯示已用幾 %，沒設則顯示沒有額度限制。同樣只在登入還沒過期時查（Grok 的登入約 7 天）。
+
+**Grok Bot**：每週額度已用百分比、何時重置與方案。這是 Grok Bot **自己快取**在磁碟上的數字（每個帳號各一份），AIOM 直接讀取，完全不連網、不使用 token；畫面會標出快取時間。沒在 Grok Bot 裡用過的帳號還沒有快取，會顯示說明。
 
 - 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`、`aiom usage gemini`、`aiom usage grok`。
 

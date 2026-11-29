@@ -285,7 +285,10 @@ function drawUsage(p, a) {
     const kind = v.usable_now ? 'ok' : (soon ? 'warn' : '');
     vouchers = `<span class="chip ${kind}" title="${esc(how + (list ? `\n${list}` : ''))}">重置券 ${v.available} 張${first}${usable}</span>`;
   }
-  const chips = plan || out || vouchers ? `<div class="chips">${plan}${out}${vouchers}</div>` : '';
+  const cached = u.as_of
+    ? `<span class="chip" title="${esc(p.name)} 自己快取的數字，不是剛向服務查詢的">快取於 ${esc(when(u.as_of))}</span>`
+    : '';
+  const chips = plan || out || vouchers || cached ? `<div class="chips">${plan}${out}${vouchers}${cached}</div>` : '';
   const none = p.id === 'grok'
     ? 'Grok 只回報按量付費的用量，不提供 SuperGrok 方案額度；目前沒有設定按量付費上限。'
     : '沒有回報額度限制';

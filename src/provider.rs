@@ -66,6 +66,9 @@ pub enum UsageApi {
     GeminiCli { artifacts: Vec<String> },
     /// Grok's billing summary, with the token in `auth.json` (`artifact`).
     Grok { artifact: String },
+    /// The weekly usage Grok Bot caches per account in its persistence
+    /// folder `dir`; read offline, keyed by the account's identity.
+    GrokBotCache { dir: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -575,6 +578,82 @@ fn antigravity(ctx: &Ctx) -> Provider {
     }
 }
 
+/// RFC 4648 base32 in lower case without padding, as Grok Bot names the
+/// files of its persistence folder.
+pub fn base32_lower(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::new();
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
+        }
+        buffer &= (1 << bits) - 1;
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// The file Grok Bot keeps one value of its client state in.
+pub fn grok_bot_slice(dir: &std::path::Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.blob", base32_lower(name.as_bytes())))
+}
+
+/// Grok Bot (desktop app; built on Anysphere's "sand" client). The login
+/// is the plain `cursor-accounts` entry of `sand-secrets.json` (tokens per
+/// account scope, plus which one is active); the device's machine id and
+/// local file key beside it are left alone, so the Mac stays one device.
+/// The active account id is the `account-slot` slice; per-account state
+/// (including a weekly usage cache) lives in slices named after the
+/// account, which are left in place. The app is quit while swapping.
+fn grok_bot(ctx: &Ctx) -> Provider {
+    let dir = ctx.home.join("Library/Application Support/Grok Bot");
+    let persistence = dir.join("sand-client-persistence");
+    let slot = grok_bot_slice(&persistence, "sand.client.slice.client-meta.account-slot");
+    let dot = ctx.home.join(".grokbot");
+    Provider {
+        id: "grok-bot".into(),
+        name: "Grok Bot".into(),
+        binary: None,
+        login: None,
+        install: None,
+        app: Some(AppInfo {
+            bundle_id: "com.anysphere.sand".into(),
+            name: "Grok Bot".into(),
+            paths: vec![
+                PathBuf::from("/Applications/Grok Bot.app"),
+                ctx.home.join("Applications").join("Grok Bot.app"),
+            ],
+        }),
+        artifacts: vec![
+            Artifact::json_keys("sand-accounts", dir.join("sand-secrets.json"), &["cursor-accounts"], true),
+            Artifact::file("account-slot", slot.clone(), false),
+            Artifact::file("gateway-descriptor", dir.join("gateway-descriptor.json"), false),
+            Artifact::file("Cookies", dir.join("Cookies"), false),
+            Artifact::json_keys(
+                "grokbot-settings-account",
+                dot.join("settings.json"),
+                &["activeAccountScope", "hasSeenOnboardingAccountScope"],
+                false,
+            ),
+            Artifact::file(
+                "local-exec-credential",
+                dot.join("local-exec-daemon-credential.json"),
+                false,
+            ),
+        ],
+        identity: vec![json_string(&slot, "value")],
+        label: Vec::new(),
+        usage: Some(UsageApi::GrokBotCache { dir: persistence }),
+        builtin: true,
+    }
+}
+
 /// Gemini CLI: OAuth tokens in `oauth_creds.json` (or the keychain on newer
 /// builds), the account list in `google_accounts.json`, an optional API key
 /// in `.env`, and the chosen auth method inside `settings.json`.
@@ -682,6 +761,7 @@ pub fn builtins(ctx: &Ctx) -> Vec<Provider> {
         gemini(ctx),
         antigravity(ctx),
         grok(ctx),
+        grok_bot(ctx),
         opencode(ctx),
     ]
 }
