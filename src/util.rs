@@ -25,6 +25,18 @@ pub fn fmt_time(secs: u64) -> String {
     )
 }
 
+/// `2026-11-14T22:30:05Z`
+pub fn iso_utc(secs: u64) -> String {
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
 /// `20261114-223005`, sortable and safe as a directory name.
 pub fn stamp(secs: u64) -> String {
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);
@@ -313,79 +325,59 @@ mod tests {
     }
 }
 
-/// GET `url` with `curl` (present on every macOS and most Linux systems).
-/// The headers, which may carry credentials, go through curl's stdin rather
-/// than its command line, where other users could see them. Returns the HTTP
-/// status and the body.
-pub fn http_get(url: &str, headers: &[(&str, &str)], timeout_secs: u64) -> anyhow::Result<(u16, Vec<u8>)> {
-    use anyhow::bail;
-    use std::process::{Command, Stdio};
-
-    let mut input = String::new();
-    for (name, value) in headers {
-        if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
-            bail!("invalid HTTP header {name}");
+/// A string for curl's config syntax: double-quoted, with `\\`, `"` and
+/// line breaks escaped.
+fn curl_quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
         }
-        input.push_str(&format!("{name}: {value}\n"));
     }
-    let mut child = Command::new("curl")
-        .args(["--silent", "--show-error", "--max-time"])
-        .arg(timeout_secs.to_string())
-        .args(["--header", "@-", "--write-out", "\n%{http_code}", "--", url])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running curl")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).context("passing headers to curl")?;
-    }
-    let out = child.wait_with_output().context("running curl")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{}", err.trim().trim_start_matches("curl: "));
-    }
-    let mut body = out.stdout;
-    let split = body.iter().rposition(|&b| b == b'\n').unwrap_or(0);
-    let code = std::str::from_utf8(&body[split..])
-        .ok()
-        .and_then(|c| c.trim().parse().ok())
-        .context("curl did not report an HTTP status")?;
-    body.truncate(split);
-    Ok((code, body))
+    out.push('"');
+    out
 }
 
-/// POST `body` to `url` with `curl`. Headers (which may carry credentials)
-/// go through stdin; the body is passed as an argument, so it must not be
-/// secret. Returns the HTTP status and the response body.
-pub fn http_post(
+/// Make an HTTP request with `curl` (present on every macOS and most Linux
+/// systems). The URL, headers and body all go to curl as a config file on
+/// its stdin, never on its command line, where other users could see
+/// credentials. Returns the HTTP status and the response body.
+pub fn http_request(
     url: &str,
     headers: &[(&str, &str)],
-    body: &str,
+    body: Option<&str>,
     timeout_secs: u64,
 ) -> anyhow::Result<(u16, Vec<u8>)> {
     use anyhow::bail;
     use std::process::{Command, Stdio};
 
-    let mut input = String::new();
+    let mut config = String::new();
+    config.push_str(&format!("url = {}\n", curl_quote(url)));
     for (name, value) in headers {
         if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
             bail!("invalid HTTP header {name}");
         }
-        input.push_str(&format!("{name}: {value}\n"));
+        config.push_str(&format!("header = {}\n", curl_quote(&format!("{name}: {value}"))));
+    }
+    if let Some(body) = body {
+        config.push_str(&format!("data-binary = {}\n", curl_quote(body)));
     }
     let mut child = Command::new("curl")
         .args(["--silent", "--show-error", "--max-time"])
         .arg(timeout_secs.to_string())
-        .args(["--header", "@-", "--write-out", "\n%{http_code}"])
-        .args(["--data-binary", body, "--", url])
+        .args(["--write-out", "\n%{http_code}", "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("running curl")?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).context("passing headers to curl")?;
+        stdin.write_all(config.as_bytes()).context("passing the request to curl")?;
     }
     let out = child.wait_with_output().context("running curl")?;
     if !out.status.success() {
@@ -400,6 +392,21 @@ pub fn http_post(
         .context("curl did not report an HTTP status")?;
     resp.truncate(split);
     Ok((code, resp))
+}
+
+/// GET `url`; see [`http_request`].
+pub fn http_get(url: &str, headers: &[(&str, &str)], timeout_secs: u64) -> anyhow::Result<(u16, Vec<u8>)> {
+    http_request(url, headers, None, timeout_secs)
+}
+
+/// POST `body` to `url`; see [`http_request`]. The body may be secret.
+pub fn http_post(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    timeout_secs: u64,
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    http_request(url, headers, Some(body), timeout_secs)
 }
 
 /// A numeric claim of a JWT, such as `exp`.
@@ -423,5 +430,16 @@ mod path_tests {
         assert_eq!(v["x.y"], 3);
         assert!(json_remove(&mut v, "a\\.b"));
         assert!(v.get("a.b").is_none() && v["a"]["b"] == 2);
+    }
+}
+
+#[cfg(test)]
+mod curl_tests {
+    use super::*;
+
+    #[test]
+    fn quotes_for_curl_config() {
+        assert_eq!(curl_quote(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(curl_quote("x\ny"), r#""x\ny""#);
     }
 }

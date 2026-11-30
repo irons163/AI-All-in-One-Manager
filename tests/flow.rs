@@ -1858,3 +1858,135 @@ fn antigravity_usage_falls_back_to_model_quotas_without_a_summary() {
     assert_eq!(usage.windows[0].used_percent.round(), 25.0);
     assert_eq!(usage.windows[1].scope.as_deref(), Some("Claude · GPT-OSS"));
 }
+
+// ---- Codex: refreshing expired saved logins ----------------------------------
+
+fn fake_jwt(exp: u64) -> String {
+    let b64url = |v: &Value| b64(v.to_string().as_bytes()).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string();
+    format!("{}.{}.sig", b64url(&json!({"alg": "none"})), b64url(&json!({"exp": exp, "email": "x@x.io"})))
+}
+
+/// Answers each request by path (the first route whose key the path ends
+/// with) and records "<path> <body>".
+fn routes_server(requests: usize, routes: Vec<(&'static str, &'static str, Value)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(requests) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut path, mut len) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((_, rest)) = line.split_once(' ').filter(|_| path.is_empty()) {
+                    path = rest.split(' ').next().unwrap_or_default().to_string();
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let (status, answer) = routes
+                .iter()
+                .find(|(key, _, _)| path.contains(key))
+                .map(|(_, status, json)| (*status, json.to_string()))
+                .unwrap_or(("404 Not Found", "{}".into()));
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+            seen.push(format!("{path} {}", String::from_utf8_lossy(&body)));
+        }
+        seen
+    });
+    (url, handle)
+}
+
+fn codex_auth_with(home: &Path, email: &str, access: &str, refresh: &str) {
+    write(
+        &codex_auth(home),
+        &json!({"email": email, "tokens": {"access_token": access, "refresh_token": refresh, "account_id": "acct"}}),
+    );
+}
+
+#[test]
+fn codex_usage_refreshes_an_expired_saved_login() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let home = dir.path();
+    let codex = get(&ctx, "codex");
+    let far = aiom::util::now_secs() + 3600;
+    codex_auth_with(home, "old@x.io", &fake_jwt(1_000), "rt-old");
+    ops::save(&ctx, &codex, "old", false, None).unwrap();
+    codex_auth_with(home, "live@x.io", &fake_jwt(far), "rt-live");
+    ops::save(&ctx, &codex, "live", false, None).unwrap();
+
+    let fresh = fake_jwt(far + 1);
+    let fresh_static: &'static str = Box::leak(fresh.clone().into_boxed_str());
+    let (url, server) = routes_server(
+        3,
+        vec![
+            ("/oauth/token", "200 OK", json!({"access_token": fresh_static, "refresh_token": "rt-new", "id_token": "id-new"})),
+            ("/wham/usage", "200 OK", json!({"plan_type": "plus", "rate_limit": {"primary_window": {"used_percent": 30, "limit_window_seconds": 18000}}})),
+        ],
+    );
+    ctx.set_var("AIOM_CODEX_TOKEN_URL", &format!("{url}/oauth/token"));
+    ctx.set_var("AIOM_CODEX_USAGE_URL", &format!("{url}/backend-api/wham/usage"));
+
+    let reports = usage::accounts(&ctx, &codex).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let AccountUsage::Ok { usage } = by("old") else { panic!("{:?}", by("old")) };
+    assert_eq!(usage.windows[0].used_percent, 30.0);
+    assert!(matches!(by("live"), AccountUsage::Ok { .. }));
+    let seen = server.join().unwrap();
+    let refresh = seen.iter().find(|s| s.starts_with("/oauth/token")).unwrap();
+    let body: Value = serde_json::from_str(refresh.split_once(' ').unwrap().1).unwrap();
+    assert_eq!(body["grant_type"], "refresh_token");
+    assert_eq!(body["refresh_token"], "rt-old");
+    assert_eq!(body["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann");
+    assert_eq!(seen.iter().filter(|s| s.starts_with("/oauth/token")).count(), 1, "the live login is left to Codex");
+
+    // The new tokens are kept in the saved account; the live login is untouched.
+    let saved = read(&home.join(".aiom/profiles/codex/old/auth.json"));
+    assert_eq!(saved["tokens"]["refresh_token"], "rt-new");
+    assert_eq!(saved["tokens"]["access_token"], fresh);
+    assert_eq!(saved["tokens"]["id_token"], "id-new");
+    assert_eq!(saved["tokens"]["account_id"], "acct");
+    assert!(saved["last_refresh"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(read(&codex_auth(home))["tokens"]["refresh_token"], "rt-live");
+}
+
+#[test]
+fn codex_usage_asks_for_a_new_sign_in_when_refresh_is_refused() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let home = dir.path();
+    let codex = get(&ctx, "codex");
+    codex_auth_with(home, "old@x.io", &fake_jwt(1_000), "rt-old");
+    ops::save(&ctx, &codex, "old", false, None).unwrap();
+    // Another account is live, so "old" is only a saved login.
+    codex_auth_with(home, "live@x.io", &fake_jwt(1_000), "rt-live");
+    ops::save(&ctx, &codex, "live", false, None).unwrap();
+    let before = fs::read(home.join(".aiom/profiles/codex/old/auth.json")).unwrap();
+
+    let (url, server) = routes_server(1, vec![("/oauth/token", "400 Bad Request", json!({"error": "invalid_grant"}))]);
+    ctx.set_var("AIOM_CODEX_TOKEN_URL", &format!("{url}/oauth/token"));
+    let reports = usage::accounts(&ctx, &codex).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    assert_eq!(
+        by("old"),
+        AccountUsage::Unavailable { reason: format!("{} (invalid_grant)", usage::CODEX_RELOGIN) }
+    );
+    // The live login has expired too, but Codex refreshes that one itself.
+    assert_eq!(by("live"), AccountUsage::Expired);
+    server.join().unwrap();
+    assert_eq!(fs::read(home.join(".aiom/profiles/codex/old/auth.json")).unwrap(), before, "unchanged");
+}

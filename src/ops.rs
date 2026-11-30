@@ -748,6 +748,23 @@ pub fn account_artifact(
     snap_get(ctx, &store::profile_loc(ctx, &p.id, &meta.name), art)
 }
 
+/// Whether the live login is this account, so that its live copy is the
+/// one in use (and the freshest).
+pub fn is_live_account(ctx: &Ctx, p: &Provider, meta: &Meta, active: Option<&str>) -> bool {
+    active == Some(meta.name.as_str()) && p.logged_in(ctx) && compatible(&p.live_identity(ctx), &meta.identity)
+}
+
+/// Replace one credential of a saved account's snapshot (e.g. after its
+/// tokens were refreshed). The live login is not touched.
+pub fn save_account_artifact(ctx: &Ctx, p: &Provider, name: &str, artifact: &str, data: &[u8]) -> Result<()> {
+    let art = p
+        .artifacts
+        .iter()
+        .find(|a| a.id == artifact)
+        .ok_or_else(|| anyhow!("{} has no credential named '{artifact}'", p.name))?;
+    snap_put(ctx, &store::profile_loc(ctx, &p.id, name), art, Some(data))
+}
+
 /// Delete a saved account. The live login is not touched.
 pub fn remove(ctx: &Ctx, p: &Provider, name: &str) -> Result<()> {
     if store::load_meta(ctx, &p.id, name)?.is_none() {

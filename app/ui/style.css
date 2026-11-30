@@ -657,6 +657,10 @@ button.small {
 }
 
 .usage.note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
   color: var(--muted);
 }
 

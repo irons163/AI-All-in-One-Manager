@@ -12,6 +12,12 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
+/// Where the Codex CLI refreshes its ChatGPT login, and the public client id
+/// of the open-source Codex CLI it refreshes it as.
+pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_RELOGIN: &str =
+    "the saved login can no longer be refreshed; sign in to this account again";
 /// ChatGPT's endpoint the Codex CLI and app use for their usage display.
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// Anthropic's endpoint Claude Code's `/usage` and the Claude apps use.
@@ -187,7 +193,16 @@ fn prepare(
     let now = util::now_secs();
     match api {
         UsageApi::Codex { artifact } => match load(artifact) {
-            Ok(Some(data)) => codex_query(&data, now),
+            Ok(Some(data)) => match codex_query(&data, now) {
+                // A saved login that is not in use: refresh it the way the
+                // Codex CLI would, and keep the new tokens in the snapshot.
+                // The live login is left to Codex, which refreshes it itself.
+                Query::Done(AccountUsage::Expired) if !ops::is_live_account(ctx, p, meta, active) => {
+                    let url = ctx.var("AIOM_CODEX_TOKEN_URL").unwrap_or(CODEX_TOKEN_URL);
+                    codex_refresh(ctx, p, meta, artifact, &data, url, now)
+                }
+                query => query,
+            },
             Ok(None) => no_login(),
             Err(err) => failed(format!("{err:#}")),
         },
@@ -966,6 +981,75 @@ pub fn parse_claude(json: &Value, plan: Option<String>) -> Usage {
         reset_vouchers: None,
         as_of: None,
     }
+}
+
+/// Exchange a saved Codex login's refresh token for new tokens, save them
+/// in the account's snapshot right away (the old refresh token stops
+/// working), and ask for usage with the new access token.
+fn codex_refresh(
+    ctx: &Ctx,
+    p: &Provider,
+    meta: &Meta,
+    artifact: &str,
+    auth_json: &[u8],
+    url: &str,
+    now: u64,
+) -> Query {
+    let Ok(mut auth) = serde_json::from_slice::<Value>(auth_json) else {
+        return failed("the saved auth.json is not valid JSON");
+    };
+    let Some(refresh) = auth.pointer("/tokens/refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+        return Query::Done(AccountUsage::Expired);
+    };
+    let body = serde_json::json!({
+        "client_id": CODEX_CLIENT_ID,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh,
+        "scope": "openid profile email",
+    })
+    .to_string();
+    let headers = [("Content-Type", "application/json"), ("Accept", "application/json")];
+    let fresh = match util::http_post(url, &headers, &body, TIMEOUT_SECS) {
+        Ok((200, resp)) => match serde_json::from_slice::<Value>(&resp) {
+            Ok(json) => json,
+            Err(_) => return failed("the login service answered with something other than JSON"),
+        },
+        // invalid_grant, refresh_token_reused, …: only a new sign-in helps.
+        Ok((400 | 401, resp)) => {
+            let why = serde_json::from_slice::<Value>(&resp).ok().and_then(|j| {
+                j.pointer("/error/code")
+                    .or_else(|| j.pointer("/error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            return Query::Done(AccountUsage::Unavailable {
+                reason: match why {
+                    Some(why) => format!("{CODEX_RELOGIN} ({why})"),
+                    None => CODEX_RELOGIN.into(),
+                },
+            });
+        }
+        Ok((code, resp)) => return failed(service_error(code, &resp)),
+        Err(err) => return failed(format!("{err:#}")),
+    };
+    let Some(access) = fresh["access_token"].as_str() else {
+        return failed("the login service did not return an access token");
+    };
+    let tokens = &mut auth["tokens"];
+    tokens["access_token"] = Value::from(access);
+    for key in ["refresh_token", "id_token"] {
+        if let Some(value) = fresh[key].as_str() {
+            tokens[key] = Value::from(value);
+        }
+    }
+    auth["last_refresh"] = Value::from(util::iso_utc(now));
+    let Ok(bytes) = serde_json::to_vec_pretty(&auth) else {
+        return failed("could not write the refreshed login");
+    };
+    if let Err(err) = ops::save_account_artifact(ctx, p, &meta.name, artifact, &bytes) {
+        return failed(format!("the login was refreshed but could not be saved: {err:#}"));
+    }
+    codex_query(&bytes, now)
 }
 
 fn codex_query(auth_json: &[u8], now: u64) -> Query {

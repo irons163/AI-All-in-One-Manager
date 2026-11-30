@@ -247,6 +247,10 @@ function ensureUsage(p, { force = false } = {}) {
 // Cached usage older than this is marked as possibly out of date.
 const STALE_CACHE_SECS = 3600;
 
+// The start of the reason given when a saved login can no longer be
+// refreshed (the service's error code may follow in parentheses).
+const RELOGIN = 'the saved login can no longer be refreshed; sign in to this account again';
+
 // Chinese for the reasons the backend gives when usage cannot be shown.
 const REASONS = {
   'only the account signed in to Antigravity right now can be checked; switch to it to see its usage':
@@ -271,7 +275,16 @@ function drawUsage(p, a) {
       : '切換過去使用一次就會更新';
     return `<div class="usage note warn">這個帳號存檔的登入已過期或已登出，查不到額度。${how}。</div>`;
   }
-  if (r.state === 'unavailable') return `<div class="usage note">${esc(REASONS[r.reason] || r.reason)}</div>`;
+  if (r.state === 'unavailable') {
+    const relogin = r.reason.startsWith(RELOGIN);
+    const text = relogin
+      ? `存檔的登入已無法更新${r.reason.slice(RELOGIN.length).trim() ? `（${r.reason.slice(RELOGIN.length).trim().replace(/^\(|\)$/g, '')}）` : ''}，請重新登入這個帳號。`
+      : (REASONS[r.reason] || r.reason);
+    const button = relogin && p.login_command
+      ? ` <button type="button" class="ghost small" data-action="relogin" data-name="${esc(a.name)}">重新登入</button>`
+      : '';
+    return `<div class="usage note warn">${esc(text)}${button}</div>`;
+  }
   if (r.state === 'failed') return `<div class="usage note warn" title="${esc(r.error)}">查詢額度失敗：${esc(r.error)}</div>`;
   const u = r.usage;
   const plan = planName(u.plan) ? `<span class="chip">${esc(planName(u.plan))}</span>` : '';
@@ -598,6 +611,15 @@ const actions = {
     });
     if (!values) return;
     await perform('start_login', { provider: p.id, name: values.name.trim(), force: false });
+  },
+
+  async relogin(p, { name }) {
+    const sure = await ask({
+      title: `重新登入 ${p.name} 帳號「${name}」`,
+      body: `會開啟終端機視窗執行「${p.login_command}」。請登入「${name}」這個帳號；登入成功後會取代它原本的存檔，沒完成則還原目前的登入。`,
+      ok: '開始登入',
+    });
+    if (sure) await perform('start_login', { provider: p.id, name, force: true });
   },
 
   async switch(p, { name, force }) {
