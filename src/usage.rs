@@ -19,6 +19,9 @@ pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Google Code Assist, the backend Antigravity and Gemini CLI share. The
 /// method name is appended, e.g. `:retrieveUserQuota`.
 pub const CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+/// OpenCode's site; the Go allowance is at `/zen/go/v1/usage` and Console
+/// budgets at `<console>/api/policies/current-budgets`.
+pub const OPENCODE_URL: &str = "https://opencode.ai";
 /// The billing summary Grok's `/usage` shows.
 pub const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const TIMEOUT_SECS: u64 = 15;
@@ -90,6 +93,7 @@ enum Query {
     Claude { token: String, plan: Option<String> },
     CodeAssist { token: String },
     Grok { token: String },
+    OpenCode { token: String, org: String, console: String },
     Done(AccountUsage),
 }
 
@@ -114,12 +118,15 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
     let claude_url = ctx.var("AIOM_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_USAGE_URL).to_string();
     let code_assist_url = ctx.var("AIOM_CODE_ASSIST_URL").unwrap_or(CODE_ASSIST_URL).to_string();
     let grok_url = ctx.var("AIOM_GROK_BILLING_URL").unwrap_or(GROK_BILLING_URL).to_string();
+    // Tests point both OpenCode requests at a local server.
+    let opencode_url = ctx.var("AIOM_OPENCODE_URL").map(str::to_string);
     let results: Vec<AccountUsage> = std::thread::scope(|scope| {
         let handles: Vec<_> = queries
             .into_iter()
             .map(|query| {
                 let (codex_url, claude_url) = (codex_url.clone(), claude_url.clone());
                 let (code_assist_url, grok_url) = (code_assist_url.clone(), grok_url.clone());
+                let opencode_url = opencode_url.clone();
                 scope.spawn(move || match query {
                     Query::Done(result) => result,
                     Query::Codex { token, account_id } => {
@@ -128,6 +135,9 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
                     Query::Claude { token, plan } => claude(&claude_url, &token, plan),
                     Query::CodeAssist { token } => code_assist(&code_assist_url, &token),
                     Query::Grok { token } => grok(&grok_url, &token),
+                    Query::OpenCode { token, org, console } => {
+                        opencode(opencode_url.as_deref(), &token, &org, &console)
+                    }
                 })
             })
             .collect();
@@ -234,6 +244,11 @@ fn prepare(
             Some(id) => Query::Done(grok_bot_cached(dir, id, now)),
             None => no_login(),
         },
+        UsageApi::OpenCode { artifact } => match load(artifact) {
+            Ok(Some(data)) => opencode_query(&data, now),
+            Ok(None) => no_login(),
+            Err(err) => failed(format!("{err:#}")),
+        },
         UsageApi::Grok { artifact } => match load(artifact) {
             Ok(Some(data)) => grok_query(&data, now),
             Ok(None) => no_login(),
@@ -320,6 +335,138 @@ pub fn parse_grok_bot(json: &Value, _now: u64) -> AccountUsage {
             limit_reached: refuses || percent >= 100.0,
             reset_vouchers: None,
             as_of: value["reading"]["readAtMs"].as_u64().map(|ms| ms / 1000),
+        },
+    }
+}
+
+/// The OpenCode Console login among saved OpenCode 2.x database rows:
+/// `{"credential": [{"integration_id": "opencode", "value": "<JSON>", …}]}`
+/// where the value holds `access`, `expires` (ms) and `metadata.server`
+/// and `metadata.orgID`. Only an unexpired token is used.
+fn opencode_query(rows: &[u8], now: u64) -> Query {
+    let Ok(json) = serde_json::from_slice::<Value>(rows) else {
+        return Query::Done(AccountUsage::Unavailable {
+            reason: "this login predates OpenCode 2; its usage cannot be read".into(),
+        });
+    };
+    let mut logins: Vec<&Value> = json["credential"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["integration_id"] == "opencode")
+        .collect();
+    logins.sort_by_key(|row| std::cmp::Reverse(row["active"].as_i64().unwrap_or(0)));
+    let Some(value) = logins
+        .iter()
+        .find_map(|row| row["value"].as_str().and_then(|v| serde_json::from_str::<Value>(v).ok()))
+    else {
+        return Query::Done(AccountUsage::Unavailable {
+            reason: "not signed in to OpenCode Console; usage is only known for OpenCode Go and Console".into(),
+        });
+    };
+    let (Some(token), Some(org)) = (
+        value["access"].as_str().filter(|t| !t.is_empty()),
+        value.pointer("/metadata/orgID").and_then(Value::as_str),
+    ) else {
+        return no_login();
+    };
+    if value["expires"].as_u64().is_some_and(|ms| ms <= now * 1000) {
+        return Query::Done(AccountUsage::Expired);
+    }
+    let console = value
+        .pointer("/metadata/server")
+        .and_then(Value::as_str)
+        .unwrap_or("https://opencode.ai/console")
+        .trim_end_matches('/')
+        .to_string();
+    Query::OpenCode {
+        token: token.to_string(),
+        org: org.to_string(),
+        console,
+    }
+}
+
+/// OpenCode Go's allowance and the workspace's Console budgets. Either may
+/// be missing (403): no Go subscription, or no budgets allowed to be seen.
+fn opencode(test_url: Option<&str>, token: &str, org: &str, console: &str) -> AccountUsage {
+    let auth = format!("Bearer {token}");
+    let base = [("Authorization", auth.as_str()), ("Accept", "application/json"), ("User-Agent", "aiom")];
+    let origin = match test_url {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => console
+            .find("://")
+            .and_then(|i| console[i + 3..].find('/').map(|j| console[..i + 3 + j].to_string()))
+            .unwrap_or_else(|| OPENCODE_URL.to_string()),
+    };
+    let console = match test_url {
+        Some(url) => format!("{}/console", url.trim_end_matches('/')),
+        None => console.to_string(),
+    };
+    let mut go_headers = base.to_vec();
+    go_headers.push(("x-opencode-org-id", org));
+    let go = match util::http_get(&format!("{origin}/zen/go/v1/usage"), &go_headers, TIMEOUT_SECS) {
+        Ok((200, body)) => serde_json::from_slice::<Value>(&body).ok(),
+        Ok((401, _)) => return AccountUsage::Expired,
+        Ok((403, _)) => None,
+        Ok((code, body)) => return AccountUsage::Failed { error: service_error(code, &body) },
+        Err(err) => return AccountUsage::Failed { error: format!("{err:#}") },
+    };
+    let budgets = match util::http_get(&format!("{console}/api/policies/current-budgets"), &base, TIMEOUT_SECS) {
+        Ok((200, body)) => serde_json::from_slice::<Value>(&body).ok(),
+        Ok((401, _)) => return AccountUsage::Expired,
+        Ok((403, _)) => None,
+        Ok((code, body)) => return AccountUsage::Failed { error: service_error(code, &body) },
+        Err(err) => return AccountUsage::Failed { error: format!("{err:#}") },
+    };
+    parse_opencode(go.as_ref(), budgets.as_ref())
+}
+
+/// Go's rolling, weekly and monthly windows, then one window per budget.
+pub fn parse_opencode(go: Option<&Value>, budgets: Option<&Value>) -> AccountUsage {
+    let mut windows = Vec::new();
+    let mut limit_reached = false;
+    if let Some(usage) = go.map(|g| &g["usage"]) {
+        for (key, minutes, scope) in [("rolling", 0, Some("Go rolling")), ("weekly", 10_080, Some("Go")), ("monthly", 0, Some("Go monthly"))] {
+            let w = &usage[key];
+            let Some(percent) = w["percent"].as_f64() else { continue };
+            limit_reached |= w["status"] == "rate-limited";
+            windows.push(Window {
+                minutes,
+                used_percent: percent.clamp(0.0, 100.0),
+                resets_at: w["resetsAt"].as_str().and_then(util::parse_utc).or_else(|| w["resetsAt"].as_u64().map(|ms| ms / 1000)),
+                scope: scope.map(str::to_string),
+            });
+        }
+    }
+    for budget in budgets.and_then(Value::as_array).into_iter().flatten() {
+        let (Some(limit), Some(spent)) = (budget["limitDollars"].as_f64(), budget["spentDollars"].as_f64()) else {
+            continue;
+        };
+        if limit <= 0.0 {
+            continue;
+        }
+        let used = (spent / limit * 100.0).clamp(0.0, 100.0);
+        limit_reached |= spent >= limit;
+        let per = budget["per"].as_str().unwrap_or("period");
+        windows.push(Window {
+            minutes: 0,
+            used_percent: used,
+            resets_at: budget["resetsAt"].as_str().and_then(util::parse_utc),
+            scope: Some(format!("budget ${spent:.2}/${limit:.2} per {per}")),
+        });
+    }
+    if windows.is_empty() {
+        return AccountUsage::Unavailable {
+            reason: "no OpenCode Go subscription and no Console budgets on this workspace".into(),
+        };
+    }
+    AccountUsage::Ok {
+        usage: Usage {
+            plan: go.map(|_| "OpenCode Go".to_string()),
+            windows,
+            limit_reached,
+            reset_vouchers: None,
+            as_of: None,
         },
     }
 }

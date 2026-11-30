@@ -419,7 +419,7 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
         }
     }
     if !shown && !explicit {
-        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, gemini, grok, grok-bot).");
+        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, gemini, grok, grok-bot, opencode).");
     }
     Ok(())
 }

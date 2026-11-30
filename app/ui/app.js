@@ -267,7 +267,13 @@ function drawUsage(p, a) {
     const reset = w.resets_at
       ? `<span class="reset" title="${esc(when(w.resets_at))}">${esc(timeUntil(w.resets_at))}重置</span>`
       : '';
-    const scope = w.scope === 'on-demand' ? '按量付費' : w.scope;
+    const per = { day: '日', week: '週', month: '月' };
+    const scope = w.scope === 'on-demand'
+      ? '按量付費'
+      : (w.scope || '')
+        .replace(/^Go rolling$/, 'Go 滾動')
+        .replace(/^Go monthly$/, 'Go 每月')
+        .replace(/^budget (\S+) per (\w+)$/, (_, amount, p) => `預算 ${amount}（每${per[p] || p}）`);
     const name = (windowName(w.minutes) + (scope ? ` ${scope}` : '')).trim();
     return `
       <div class="limit">

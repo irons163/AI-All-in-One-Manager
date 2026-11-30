@@ -161,7 +161,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | `gemini` | `~/.gemini/oauth_creds.json`、`google_accounts.json`、`.env`、`settings.json` 裡的認證方式欄位；macOS 另含 Keychain 的 `gemini-cli-oauth` | `GEMINI_CLI_HOME` |
 | `grok` | `~/.grok/auth.json` | `GROK_HOME` |
 | `grok-bot` | Grok Bot 桌面 App 的登入（見上方「Grok Bot」），切換時會關閉並重新開啟 Grok Bot | — |
-| `opencode` | `~/.local/share/opencode/auth.json` | `XDG_DATA_HOME` |
+| `opencode` | OpenCode 2.x：`~/.local/share/opencode/opencode.db` 裡的登入資料表（`account`、`control_account`、`credential`、`account_state`），對話與專案等其他資料表不動；切換時會先用 `opencode service stop` 停止背景服務，換好後再 `opencode service start`。1.x 的 `~/.local/share/opencode/auth.json` 也一併管理 | `XDG_DATA_HOME`、`XDG_STATE_HOME` |
 
 執行 `aiom providers` 可以看到在你的機器上實際解析出的路徑，以及每一項目前是否存在。
 
@@ -201,7 +201,7 @@ jwt_claim = "email"          # 省略 jwt_claim 則直接取該欄位的字串
 
 ## 使用額度
 
-AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Gemini CLI**、**Grok CLI** 與 **Grok Bot**。
+AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Gemini CLI**、**Grok CLI**、**Grok Bot** 與 **OpenCode**。
 
 **Codex**：5 小時與每週額度——已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**、各自何時到期（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
 
@@ -215,6 +215,8 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 **Grok CLI**：顯示 Grok `/usage` 的資料，向 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` 查詢。Grok 只回報每週計費週期與按量付費的用量，**不提供 SuperGrok 方案本身用了多少**；有設按量付費上限時顯示已用幾 %，沒設則顯示沒有額度限制。同樣只在登入還沒過期時查（Grok 的登入約 7 天）。
 
 **Grok Bot**：每週額度已用百分比、何時重置與方案。這是 Grok Bot **自己快取**在磁碟上的數字（每個帳號各一份），AIOM 直接讀取，完全不連網、不使用 token；畫面會標出快取時間。沒在 Grok Bot 裡用過的帳號還沒有快取，會顯示說明。
+
+**OpenCode**：登入 OpenCode Console 的帳號會顯示 **OpenCode Go** 訂閱的滾動、每週、每月額度，以及工作區 **Console 預算**的已花金額與上限（向 `https://opencode.ai/zen/go/v1/usage` 與 `…/console/api/policies/current-budgets` 查詢）。沒有 Go 訂閱也沒設預算時會直接說明。只連接其他服務（例如 Anthropic、OpenAI 的 API key）的 OpenCode 帳號沒有額度可查。同樣只在登入還沒過期時查。
 
 - 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`、`aiom usage gemini`、`aiom usage grok`。
 
@@ -250,7 +252,7 @@ Codex 的做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號�
 
 - **Claude Code + `CLAUDE_CONFIG_DIR`（macOS）**：設定此變數時 Claude Code 可能使用不同名稱的 Keychain 項目，aiom 目前只處理預設的 `Claude Code-credentials`。
 - **Codex**：若在 `config.toml` 設定 `cli_auth_credentials_store = "keyring"`，憑證不在 `auth.json`，目前不支援。
-- **OpenCode v2**：新版把新登入寫進 SQLite 而非 `auth.json`，目前只管理 `auth.json`。
+- **OpenCode 執行中的工作階段**：切換時背景服務會停止並重新啟動，已開著的 `opencode` 視窗可能要重開才會用新帳號。
 - **Gemini CLI**：`settings.json` 若含註解（非純 JSON），aiom 會跳過其中的認證方式欄位並提出警告，不會改動該檔。
 - Keychain 支援僅限 macOS；Linux / Windows 上使用各 CLI 的檔案型憑證。
 - 第一次讀取其他程式建立的 Keychain 項目時，macOS 可能會跳出授權視窗。

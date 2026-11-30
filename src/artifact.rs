@@ -24,6 +24,9 @@ pub enum Kind {
     Dir { path: PathBuf },
     /// A generic-password item in the OS keychain.
     Keychain { service: String, account: String },
+    /// Every row of some tables of an SQLite database; the rest of the
+    /// database is left alone. The snapshot is JSON of table -> rows.
+    SqliteRows { path: PathBuf, tables: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +66,17 @@ impl Artifact {
         }
     }
 
+    pub fn sqlite_rows(id: &str, path: PathBuf, tables: &[&str], primary: bool) -> Self {
+        Artifact {
+            id: id.to_string(),
+            kind: Kind::SqliteRows {
+                path,
+                tables: tables.iter().map(|t| t.to_string()).collect(),
+            },
+            primary,
+        }
+    }
+
     pub fn keychain(id: &str, service: &str, account: &str, primary: bool) -> Self {
         Artifact {
             id: id.to_string(),
@@ -82,6 +96,9 @@ impl Artifact {
             }
             Kind::Dir { path } => format!("{}/", path.display()),
             Kind::Keychain { service, account } => format!("keychain: {service} ({account})"),
+            Kind::SqliteRows { path, tables } => {
+                format!("{} [tables {}]", path.display(), tables.join(", "))
+            }
         }
     }
 
@@ -89,7 +106,9 @@ impl Artifact {
     pub fn exists_live(&self, ctx: &Ctx) -> bool {
         match &self.kind {
             Kind::File { path } => path.is_file(),
-            Kind::JsonKeys { .. } => matches!(self.read_live(ctx), Ok(Some(_))),
+            Kind::JsonKeys { .. } | Kind::SqliteRows { .. } => {
+                matches!(self.read_live(ctx), Ok(Some(_)))
+            }
             Kind::Dir { path } => path.is_dir(),
             Kind::Keychain { service, account } => {
                 ctx.secrets.exists(service, account).unwrap_or(false)
@@ -131,6 +150,8 @@ impl Artifact {
                     .map(Some)
                     .with_context(|| format!("reading {}", path.display()))
             }
+            Kind::SqliteRows { path, tables } => crate::sqlite_rows::read(path, tables)
+                .with_context(|| format!("reading {}", path.display())),
             Kind::Keychain { service, account } => Ok(ctx
                 .secrets
                 .get(service, account)?
@@ -188,6 +209,8 @@ impl Artifact {
                 None => remove_dir(path)
                     .with_context(|| format!("removing {}", path.display())),
             },
+            Kind::SqliteRows { path, tables } => crate::sqlite_rows::write(path, tables, data)
+                .with_context(|| format!("writing {}", path.display())),
             Kind::Keychain { service, account } => match data {
                 Some(bytes) => {
                     let secret = std::str::from_utf8(bytes)

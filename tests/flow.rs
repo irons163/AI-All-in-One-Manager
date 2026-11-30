@@ -838,8 +838,6 @@ fn usage_uses_the_freshest_login_of_each_account() {
     assert_eq!(by_name("c").usage, AccountUsage::Expired);
     // Looking up usage never changes a saved login.
     assert_eq!(read(&codex_auth(home))["tokens"]["access_token"], "b2");
-
-    assert!(usage::accounts(&ctx, &get(&ctx, "opencode")).unwrap().is_none());
 }
 
 #[test]
@@ -1436,4 +1434,246 @@ fn grok_bot_without_its_keychain_key_shows_no_email() {
     grok_bot_profile(home, "carol@x.io");
     assert_eq!(bot.live_label(&ctx), None);
     assert_eq!(bot.live_identity(&ctx).as_deref(), Some("grok|user_carol"));
+}
+
+// ---- OpenCode 2.x (logins in SQLite, a background service) -------------------
+
+fn opencode_db(home: &Path) -> PathBuf {
+    home.join(".local/share/opencode/opencode.db")
+}
+
+/// Create OpenCode's database (only the tables that matter) and a fake
+/// `opencode` on PATH for the service commands.
+fn opencode_setup(home: &Path, ctx: &mut Ctx) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(opencode_db(home).parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(opencode_db(home)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT NOT NULL, url TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, token_expiry INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+         CREATE TABLE control_account (email TEXT NOT NULL, url TEXT NOT NULL, access_token TEXT NOT NULL, refresh_token TEXT NOT NULL, token_expiry INTEGER, active INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, PRIMARY KEY (email, url));
+         CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, connector_id TEXT, method_id TEXT, active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+         CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT);
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT);
+         INSERT INTO session_v2 VALUES ('s1', 'my session');
+         PRAGMA journal_mode = WAL;",
+    )
+    .unwrap();
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("opencode"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(bin.join("opencode"), fs::Permissions::from_mode(0o755)).unwrap();
+    ctx.set_var("PATH", &bin.display().to_string());
+}
+
+/// Sign OpenCode in to the Console as `who`.
+fn opencode_login(home: &Path, who: &str, token: &str, expires_ms: u64) {
+    let db = rusqlite::Connection::open(opencode_db(home)).unwrap();
+    db.execute("DELETE FROM credential", []).unwrap();
+    let value = json!({"type": "oauth", "methodID": "device", "access": token, "refresh": "r", "expires": expires_ms,
+        "metadata": {"server": "https://opencode.ai/console", "accountID": format!("user_{who}"), "email": format!("{who}@x.io"), "orgID": format!("org_{who}"), "orgName": "Personal"}});
+    db.execute(
+        "INSERT INTO credential VALUES (?1, 'opencode', 'Personal', ?2, NULL, NULL, 1, 1, 1)",
+        rusqlite::params![format!("cred_{who}"), value.to_string()],
+    )
+    .unwrap();
+}
+
+fn opencode_live_token(home: &Path) -> String {
+    let db = rusqlite::Connection::open(opencode_db(home)).unwrap();
+    let value: String = db.query_row("SELECT value FROM credential", [], |r| r.get(0)).unwrap();
+    serde_json::from_str::<Value>(&value).unwrap()["access"].as_str().unwrap().to_string()
+}
+
+fn opencode_service(home: &Path, ctx: &mut Ctx, running: bool, refuse: bool) {
+    write(
+        &home.join(".local/state/opencode/service.json"),
+        &json!({"id": "svc", "version": "2.4.2", "url": "http://127.0.0.1:1", "pid": 4242}),
+    );
+    let apps = FakeApps::default();
+    if running {
+        apps.pids.borrow_mut().push(4242);
+    }
+    apps.refuse_stop.set(refuse);
+    ctx.apps = Box::new(apps);
+}
+
+#[test]
+fn opencode_switch_swaps_login_rows_with_the_service_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    opencode_service(home, &mut ctx, true, false);
+    let oc = get(&ctx, "opencode");
+
+    let far = (aiom::util::now_secs() + 86_400) * 1000;
+    opencode_login(home, "alice", "tok-a", far);
+    assert_eq!(oc.live_identity(&ctx).as_deref(), Some("alice@x.io"));
+    let a = ops::adopt(&ctx, &oc).unwrap().unwrap();
+    assert_eq!(a.name, "alice");
+    opencode_login(home, "bob", "tok-b", far);
+    ops::save(&ctx, &oc, "bob", false, None).unwrap();
+    assert!(ctx.apps.log().is_empty(), "saving leaves the service alone");
+
+    ops::switch(&ctx, &oc, "alice", false).unwrap();
+    assert_eq!(ctx.apps.log(), ["run opencode service stop", "run opencode service start"]);
+    assert_eq!(opencode_live_token(home), "tok-a");
+    assert_eq!(oc.live_identity(&ctx).as_deref(), Some("alice@x.io"));
+    let db = rusqlite::Connection::open(opencode_db(home)).unwrap();
+    let title: String = db.query_row("SELECT title FROM session_v2", [], |r| r.get(0)).unwrap();
+    assert_eq!(title, "my session", "sessions are not part of the login");
+
+    ops::switch(&ctx, &oc, "bob", false).unwrap();
+    assert_eq!(opencode_live_token(home), "tok-b");
+}
+
+#[test]
+fn opencode_switch_with_the_service_stopped_does_not_start_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    opencode_service(home, &mut ctx, false, false);
+    let oc = get(&ctx, "opencode");
+    let far = (aiom::util::now_secs() + 86_400) * 1000;
+    opencode_login(home, "alice", "tok-a", far);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+    opencode_login(home, "bob", "tok-b", far);
+    ops::save(&ctx, &oc, "bob", false, None).unwrap();
+    ops::switch(&ctx, &oc, "alice", false).unwrap();
+    assert!(ctx.apps.log().is_empty());
+    assert_eq!(opencode_live_token(home), "tok-a");
+}
+
+#[test]
+fn opencode_switch_changes_nothing_when_the_service_will_not_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    opencode_service(home, &mut ctx, true, true);
+    ctx.set_var("AIOM_QUIT_TIMEOUT_SECS", "1");
+    let oc = get(&ctx, "opencode");
+    let far = (aiom::util::now_secs() + 86_400) * 1000;
+    opencode_login(home, "alice", "tok-a", far);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+    opencode_login(home, "bob", "tok-b", far);
+    ops::save(&ctx, &oc, "bob", false, None).unwrap();
+    assert!(ops::switch(&ctx, &oc, "alice", false).is_err());
+    assert_eq!(opencode_live_token(home), "tok-b");
+    assert_eq!(store::active(&ctx, "opencode").unwrap().as_deref(), Some("bob"));
+}
+
+/// A fake OpenCode site: answers GETs by path, records path and token.
+fn opencode_server(requests: usize, go: Option<Value>, budgets: Value) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(requests) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut path, mut token, mut org) = (String::new(), String::new(), String::new());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("GET ") {
+                    path = rest.split(' ').next().unwrap_or_default().to_string();
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("authorization: bearer ") {
+                    token = v.trim().to_string();
+                }
+                if let Some(v) = lower.strip_prefix("x-opencode-org-id: ") {
+                    org = format!(" org={}", v.trim());
+                }
+            }
+            let (status, body) = if path.ends_with("/zen/go/v1/usage") {
+                match &go {
+                    Some(go) => ("200 OK", go.to_string()),
+                    None => ("403 Forbidden", json!({"type": "error", "error": {"message": "OpenCode Go subscription required."}}).to_string()),
+                }
+            } else {
+                ("200 OK", budgets.to_string())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            seen.push(format!("{path} {token}{org}"));
+        }
+        seen.sort();
+        seen
+    });
+    (url, handle)
+}
+
+#[test]
+fn opencode_usage_shows_go_and_budgets() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    let oc = get(&ctx, "opencode");
+    opencode_login(home, "alice", "tok-a", (aiom::util::now_secs() + 86_400) * 1000);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+
+    let go = json!({"usage": {
+        "rolling": {"status": "ok", "percent": 40, "resetsAt": "2026-12-01T00:00:00Z"},
+        "weekly": {"status": "ok", "percent": 70, "resetsAt": "2026-12-05T00:00:00Z"},
+        "monthly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-12-31T00:00:00Z"}}});
+    let budgets = json!([{"ruleID": "r1", "limitDollars": 50, "spentDollars": 12.5, "per": "month", "resetsAt": "2026-12-31T00:00:00Z"}]);
+    let (url, server) = opencode_server(2, Some(go), budgets);
+    ctx.set_var("AIOM_OPENCODE_URL", &url);
+
+    let reports = usage::accounts(&ctx, &oc).unwrap().unwrap();
+    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
+    assert_eq!(
+        server.join().unwrap(),
+        ["/console/api/policies/current-budgets tok-a", "/zen/go/v1/usage tok-a org=org_alice"]
+    );
+    assert_eq!(usage.plan.as_deref(), Some("OpenCode Go"));
+    assert_eq!(usage.windows.len(), 4);
+    assert_eq!(usage.windows[1].minutes, 10_080);
+    assert_eq!(usage.windows[1].used_percent, 70.0);
+    assert_eq!(usage.windows[3].used_percent, 25.0);
+    assert!(usage.windows[3].scope.as_deref().unwrap().starts_with("budget $12.50/$50.00"));
+    assert!(usage.limit_reached, "the monthly window is rate-limited");
+}
+
+#[test]
+fn opencode_usage_without_go_or_budgets_says_so() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    let oc = get(&ctx, "opencode");
+    opencode_login(home, "alice", "tok-a", (aiom::util::now_secs() + 86_400) * 1000);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+    let (url, server) = opencode_server(2, None, json!([]));
+    ctx.set_var("AIOM_OPENCODE_URL", &url);
+    let reports = usage::accounts(&ctx, &oc).unwrap().unwrap();
+    assert!(matches!(reports[0].usage, AccountUsage::Unavailable { .. }), "{:?}", reports[0]);
+    server.join().unwrap();
+}
+
+#[test]
+fn opencode_usage_skips_an_expired_login() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    let oc = get(&ctx, "opencode");
+    opencode_login(home, "alice", "old", 1_000);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+    let reports = usage::accounts(&ctx, &oc).unwrap().unwrap();
+    assert_eq!(reports[0].usage, AccountUsage::Expired);
 }

@@ -40,8 +40,9 @@ fn with_app_closed<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<(T, bool)> {
     let Some(app) = &p.app else {
-        return f().map(|value| (value, false));
+        return with_service_stopped(ctx, p, f).map(|value| (value, false));
     };
+    let f = || with_service_stopped(ctx, p, f);
     let was_running = ctx.apps.is_running(&app.bundle_id)?;
     if was_running {
         ctx.apps.quit(&app.bundle_id)?;
@@ -81,6 +82,49 @@ fn with_app_closed<T>(
         }
     }
     result.map(|value| (value, started))
+}
+
+/// Run `f` with the provider's background service stopped, if it has one
+/// and it is running, and start the service again afterwards. If it does
+/// not stop within `QUIT_TIMEOUT`, nothing is changed.
+fn with_service_stopped<T>(ctx: &Ctx, p: &Provider, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let Some(service) = &p.service else {
+        return f();
+    };
+    let Some(pid) = service.registered_pid().filter(|pid| ctx.apps.pid_alive(*pid)) else {
+        return f();
+    };
+    let run = |command: &[String]| -> Result<()> {
+        let program = util::find_in_path(&command[0], ctx.var("PATH"))
+            .ok_or_else(|| anyhow!("'{}' was not found on PATH", command[0]))?;
+        ctx.apps.run(&program, &command[1..])
+    };
+    run(&service.stop).with_context(|| format!("stopping {}; nothing was changed", service.name))?;
+    let timeout = ctx
+        .var("AIOM_QUIT_TIMEOUT_SECS")
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(QUIT_TIMEOUT);
+    let deadline = Instant::now() + timeout;
+    while ctx.apps.pid_alive(pid) {
+        if Instant::now() >= deadline {
+            bail!(
+                "{} did not stop within {} seconds; nothing was changed",
+                service.name,
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = f();
+    match run(&service.start) {
+        Ok(()) => result,
+        Err(err) if result.is_ok() => Err(err.context(format!(
+            "the change was made, but {} could not be started again; it starts on its own the next time you run it",
+            service.name
+        ))),
+        Err(_) => result,
+    }
 }
 
 /// Content of every artifact of a provider, in artifact order.

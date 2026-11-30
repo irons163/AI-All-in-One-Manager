@@ -38,7 +38,28 @@ pub struct Provider {
     pub label: Vec<IdentitySource>,
     /// Where to look up how much of the account's quota is used, if known.
     pub usage: Option<UsageApi>,
+    /// A background server of the CLI that keeps the login in memory; it is
+    /// stopped while the login is swapped and started again afterwards.
+    pub service: Option<ServiceInfo>,
     pub builtin: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceInfo {
+    /// What to call it in messages.
+    pub name: String,
+    /// JSON file the running service registers itself in, with its `pid`.
+    pub registration: PathBuf,
+    pub stop: Vec<String>,
+    pub start: Vec<String>,
+}
+
+impl ServiceInfo {
+    /// The process id of the registered service, if one is registered.
+    pub fn registered_pid(&self) -> Option<u32> {
+        let json: Value = serde_json::from_str(&fs::read_to_string(&self.registration).ok()?).ok()?;
+        json.get("pid")?.as_u64().and_then(|pid| u32::try_from(pid).ok())
+    }
 }
 
 /// A service that reports an account's usage limits.
@@ -69,6 +90,9 @@ pub enum UsageApi {
     /// The weekly usage Grok Bot caches per account in its persistence
     /// folder `dir`; read offline, keyed by the account's identity.
     GrokBotCache { dir: PathBuf },
+    /// OpenCode Go allowance and Console budgets, with the OpenCode Console
+    /// login found in the saved database rows (`artifact`).
+    OpenCode { artifact: String },
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +132,8 @@ pub enum IdentitySource {
     /// A string at `key` inside the first object-valued entry of a JSON
     /// file whose top-level keys vary (Grok keys its login by issuer).
     JsonAnyChild { path: PathBuf, key: String },
+    /// The first text an SQL query on the SQLite database `path` returns.
+    SqliteText { path: PathBuf, sql: String },
     /// The email in Grok Bot's account profile: `cursor-accounts` in the
     /// JSON file `path` names the active account, whose profile Electron's
     /// safeStorage encrypted with the key kept in the keychain item
@@ -140,6 +166,9 @@ impl IdentitySource {
         let (path, key) = match self {
             IdentitySource::GrokBotEmail { path, service, account } => {
                 return grok_bot_email(ctx, &fs::read(path).ok()?, service, account);
+            }
+            IdentitySource::SqliteText { path, sql } => {
+                return crate::sqlite_rows::query_text(path, sql);
             }
             IdentitySource::JsonAnyChild { path, key } => {
                 let root: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
@@ -184,7 +213,8 @@ impl IdentitySource {
             IdentitySource::CachedEmail { .. }
             | IdentitySource::KeychainJson { .. }
             | IdentitySource::JsonAnyChild { .. }
-            | IdentitySource::GrokBotEmail { .. } => {
+            | IdentitySource::GrokBotEmail { .. }
+            | IdentitySource::SqliteText { .. } => {
                 unreachable!("returned above")
             }
         }
@@ -427,6 +457,7 @@ fn claude(ctx: &Ctx) -> Provider {
         usage: Some(UsageApi::ClaudeCode {
             artifacts: vec!["keychain-credentials".into(), "credentials.json".into()],
         }),
+        service: None,
         builtin: true,
     }
 }
@@ -484,6 +515,7 @@ fn claude_desktop(ctx: &Ctx) -> Provider {
             keychain_service: "Claude Safe Storage".into(),
             keychain_account: "Claude Key".into(),
         }),
+        service: None,
         builtin: true,
     }
 }
@@ -539,6 +571,7 @@ fn codex(ctx: &Ctx) -> Provider {
         usage: Some(UsageApi::Codex {
             artifact: "auth.json".into(),
         }),
+        service: None,
         builtin: true,
     }
 }
@@ -594,6 +627,7 @@ fn antigravity(ctx: &Ctx) -> Provider {
         usage: Some(UsageApi::Antigravity {
             artifact: "keychain-login".into(),
         }),
+        service: None,
         builtin: true,
     }
 }
@@ -715,6 +749,7 @@ fn grok_bot(ctx: &Ctx) -> Provider {
             account: "Grok Bot Key".into(),
         }],
         usage: Some(UsageApi::GrokBotCache { dir: persistence }),
+        service: None,
         builtin: true,
     }
 }
@@ -758,6 +793,7 @@ fn gemini(ctx: &Ctx) -> Provider {
         usage: Some(UsageApi::GeminiCli {
             artifacts: vec!["keychain-oauth".into(), "oauth_creds.json".into()],
         }),
+        service: None,
         builtin: true,
     }
 }
@@ -791,14 +827,30 @@ fn grok(ctx: &Ctx) -> Provider {
         usage: Some(UsageApi::Grok {
             artifact: "auth.json".into(),
         }),
+        service: None,
         builtin: true,
     }
 }
 
 /// OpenCode: one `auth.json` under the XDG data directory holding the
 /// credentials of every model provider it is connected to.
+/// The account OpenCode 2.x is signed in to: its OpenCode Console login,
+/// else a signed-in OpenCode account, else the first connected service.
+const OPENCODE_IDENTITY_SQL: &str = "SELECT coalesce(
+    (SELECT json_extract(value, '$.metadata.email') FROM credential
+      WHERE integration_id = 'opencode' AND json_extract(value, '$.metadata.email') IS NOT NULL
+      ORDER BY active DESC, time_updated DESC LIMIT 1),
+    (SELECT a.email FROM account a JOIN account_state s ON s.active_account_id = a.id LIMIT 1),
+    (SELECT email FROM control_account WHERE active = 1 LIMIT 1),
+    (SELECT integration_id || ' · ' || label FROM credential ORDER BY active DESC, time_created LIMIT 1))";
+
+/// OpenCode. 2.x keeps its logins in tables of `opencode.db` beside
+/// sessions and projects, and runs a background server that holds them;
+/// 1.x kept them in `auth.json`. Only the login tables are swapped.
 fn opencode(ctx: &Ctx) -> Provider {
     let data = ctx.dir_from("XDG_DATA_HOME", ctx.home.join(".local").join("share"));
+    let state = ctx.dir_from("XDG_STATE_HOME", ctx.home.join(".local").join("state"));
+    let db = data.join("opencode").join("opencode.db");
     Provider {
         id: "opencode".into(),
         name: "OpenCode".into(),
@@ -806,14 +858,29 @@ fn opencode(ctx: &Ctx) -> Provider {
         login: command(&["opencode", "auth", "login"]),
         install: Some("npm install -g opencode-ai".into()),
         app: None,
-        artifacts: vec![Artifact::file(
-            "auth.json",
-            data.join("opencode").join("auth.json"),
-            true,
-        )],
-        identity: Vec::new(),
+        artifacts: vec![
+            Artifact::sqlite_rows(
+                "db-login",
+                db.clone(),
+                &["account", "control_account", "credential", "account_state"],
+                true,
+            ),
+            Artifact::file("auth.json", data.join("opencode").join("auth.json"), true),
+        ],
+        identity: vec![IdentitySource::SqliteText {
+            path: db,
+            sql: OPENCODE_IDENTITY_SQL.into(),
+        }],
         label: Vec::new(),
-        usage: None,
+        usage: Some(UsageApi::OpenCode {
+            artifact: "db-login".into(),
+        }),
+        service: Some(ServiceInfo {
+            name: "the OpenCode background service".into(),
+            registration: state.join("opencode").join("service.json"),
+            stop: vec!["opencode".into(), "service".into(), "stop".into()],
+            start: vec!["opencode".into(), "service".into(), "start".into()],
+        }),
         builtin: true,
     }
 }
@@ -1041,6 +1108,7 @@ fn build_custom(ctx: &Ctx, raw: CustomProvider) -> Result<Provider> {
         identity,
         label: Vec::new(),
         usage: None,
+        service: None,
         builtin: false,
     })
 }
@@ -1125,14 +1193,14 @@ mod tests {
         let path_of = |id: &str| {
             let p = find(&providers, id).unwrap();
             match &p.artifacts[0].kind {
-                Kind::File { path } => path.clone(),
+                Kind::File { path } | Kind::SqliteRows { path, .. } => path.clone(),
                 other => panic!("unexpected {other:?}"),
             }
         };
         assert_eq!(path_of("codex"), PathBuf::from("/tmp/codex-alt/auth.json"));
         assert_eq!(
             path_of("opencode"),
-            PathBuf::from("/tmp/xdg/opencode/auth.json")
+            PathBuf::from("/tmp/xdg/opencode/opencode.db")
         );
         assert_eq!(path_of("grok"), dir.path().join(".grok/auth.json"));
         assert_eq!(
