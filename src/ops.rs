@@ -765,6 +765,32 @@ pub fn save_account_artifact(ctx: &Ctx, p: &Provider, name: &str, artifact: &str
     snap_put(ctx, &store::profile_loc(ctx, &p.id, name), art, Some(data))
 }
 
+/// Re-read a saved account's identity from its snapshot, and fix the
+/// account if it was recorded differently (for example by an older aiom,
+/// or from a file that had not caught up with a new sign-in). Its label
+/// is re-read too, and dropped when the snapshot no longer supports it.
+/// Returns whether the account changed.
+pub fn reidentify(ctx: &Ctx, p: &Provider, name: &str) -> Result<bool> {
+    let Some(mut meta) = store::load_meta(ctx, &p.id, name)? else {
+        return Ok(false);
+    };
+    let loc = store::profile_loc(ctx, &p.id, name);
+    let snapshot = |id: &str| {
+        let art = p.artifacts.iter().find(|a| a.id == id)?;
+        snap_get(ctx, &loc, art).ok().flatten()
+    };
+    let Some(identity) = p.saved_identity(snapshot) else {
+        return Ok(false);
+    };
+    if meta.identity.as_deref() == Some(identity.as_str()) {
+        return Ok(false);
+    }
+    meta.label = p.saved_label(ctx, &identity, snapshot);
+    meta.identity = Some(identity);
+    store::save_meta(ctx, &meta)?;
+    Ok(true)
+}
+
 /// Delete a saved account. The live login is not touched.
 pub fn remove(ctx: &Ctx, p: &Provider, name: &str) -> Result<()> {
     if store::load_meta(ctx, &p.id, name)?.is_none() {

@@ -139,6 +139,14 @@ pub enum IdentitySource {
     JsonAnyChild { path: PathBuf, key: String },
     /// The first text an SQL query on the SQLite database `path` returns.
     SqliteText { path: PathBuf, sql: String },
+    /// For labels: the email at `email_key` of a JSON file, but only while
+    /// the id at `id_key` of the same file is the account's identity, so a
+    /// file the app has not brought up to date names no one.
+    MatchingEmail {
+        path: PathBuf,
+        id_key: String,
+        email_key: String,
+    },
     /// The email in Grok Bot's account profile: `cursor-accounts` in the
     /// JSON file `path` names the active account, whose profile Electron's
     /// safeStorage encrypted with the key kept in the keychain item
@@ -175,6 +183,8 @@ impl IdentitySource {
             IdentitySource::SqliteText { path, sql } => {
                 return crate::sqlite_rows::query_text(path, sql);
             }
+            // Needs the identity to compare with: see `Provider::live_label`.
+            IdentitySource::MatchingEmail { .. } => return None,
             IdentitySource::JsonAnyChild { path, key } => {
                 let root: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
                 return root.as_object()?.values().find_map(|child| {
@@ -219,7 +229,8 @@ impl IdentitySource {
             | IdentitySource::KeychainJson { .. }
             | IdentitySource::JsonAnyChild { .. }
             | IdentitySource::GrokBotEmail { .. }
-            | IdentitySource::SqliteText { .. } => {
+            | IdentitySource::SqliteText { .. }
+            | IdentitySource::MatchingEmail { .. } => {
                 unreachable!("returned above")
             }
         }
@@ -327,7 +338,46 @@ impl Provider {
 
     /// A friendlier name for the live account (an email), when there is one.
     pub fn live_label(&self, ctx: &Ctx) -> Option<String> {
-        self.label.iter().find_map(|s| s.resolve(ctx))
+        let mut identity: Option<Option<String>> = None;
+        self.label.iter().find_map(|source| match source {
+            IdentitySource::MatchingEmail { path, id_key, email_key } => {
+                let id = identity.get_or_insert_with(|| self.live_identity(ctx)).clone()?;
+                let root: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+                matching_email(&root, id_key, email_key, &id)
+            }
+            other => other.resolve(ctx),
+        })
+    }
+
+    /// The identity of a saved account, read from its snapshot the way
+    /// `live_identity` reads the live files (for sources that are a JSON
+    /// value of a saved file, JSON keys or keychain item). `None` when the
+    /// snapshot does not tell.
+    pub fn saved_identity(&self, snapshot: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+        self.identity.iter().find_map(|source| {
+            let (artifact, key) = match source {
+                IdentitySource::JsonString { path, key } => {
+                    let art = self.artifacts.iter().find(|a| match &a.kind {
+                        crate::artifact::Kind::File { path: p } => p == path,
+                        crate::artifact::Kind::JsonKeys { path: p, .. } => p == path,
+                        _ => false,
+                    })?;
+                    (art, key)
+                }
+                IdentitySource::KeychainJson { service, account, key } => {
+                    let art = self.artifacts.iter().find(|a| {
+                        matches!(&a.kind, crate::artifact::Kind::Keychain { service: s, account: c } if s == service && c == account)
+                    })?;
+                    (art, key)
+                }
+                _ => return None,
+            };
+            let bytes = snapshot(&artifact.id)?;
+            let text = keychain_text(std::str::from_utf8(&bytes).ok()?)?;
+            let root: Value = serde_json::from_str(&text).ok()?;
+            let value = json_get(&root, key)?.as_str()?.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        })
     }
 
     /// The same label, read from a saved account instead of the live files.
@@ -340,6 +390,15 @@ impl Provider {
         snapshot: impl Fn(&str) -> Option<Vec<u8>>,
     ) -> Option<String> {
         self.label.iter().find_map(|source| {
+            if let IdentitySource::MatchingEmail { path, id_key, email_key } = source {
+                let artifact = self.artifacts.iter().find(|a| match &a.kind {
+                    crate::artifact::Kind::File { path: p } => p == path,
+                    crate::artifact::Kind::JsonKeys { path: p, .. } => p == path,
+                    _ => false,
+                })?;
+                let root: Value = serde_json::from_slice(&snapshot(&artifact.id)?).ok()?;
+                return matching_email(&root, id_key, email_key, identity);
+            }
             if let IdentitySource::GrokBotEmail { path, service, account } = source {
                 let artifact = self.artifacts.iter().find(|a| {
                     matches!(&a.kind, crate::artifact::Kind::JsonKeys { path: p, .. } if p == path)
@@ -449,6 +508,20 @@ fn claude(ctx: &Ctx) -> Provider {
         &["oauthAccount"],
         false,
     ));
+    // The account is the one the credentials themselves name (current
+    // Claude Code records `accountUuid` beside the tokens). `.claude.json`
+    // can lag behind a new sign-in, so its email is only a fallback for
+    // credentials that predate that field.
+    let mut identity = Vec::new();
+    if ctx.keychain {
+        identity.push(IdentitySource::KeychainJson {
+            service: "Claude Code-credentials".into(),
+            account: ctx.user.clone(),
+            key: "claudeAiOauth.accountUuid".into(),
+        });
+    }
+    identity.push(json_string(&config_dir.join(".credentials.json"), "claudeAiOauth.accountUuid"));
+    identity.push(json_string(&state_file, "oauthAccount.emailAddress"));
     Provider {
         id: "claude".into(),
         name: "Claude Code".into(),
@@ -457,8 +530,14 @@ fn claude(ctx: &Ctx) -> Provider {
         install: Some("npm install -g @anthropic-ai/claude-code".into()),
         app: None,
         artifacts,
-        identity: vec![json_string(&state_file, "oauthAccount.emailAddress")],
-        label: Vec::new(),
+        identity,
+        // The email `.claude.json` records, while it is still about the
+        // account the credentials belong to.
+        label: vec![IdentitySource::MatchingEmail {
+            path: state_file.clone(),
+            id_key: "oauthAccount.accountUuid".into(),
+            email_key: "oauthAccount.emailAddress".into(),
+        }],
         usage: Some(UsageApi::ClaudeCode {
             artifacts: vec!["keychain-credentials".into(), "credentials.json".into()],
         }),
@@ -650,6 +729,16 @@ fn safe_storage_key_cached(ctx: &Ctx, service: &str, account: &str) -> Option<[u
         let password = ctx.secrets.get(service, account).ok()??;
         Some(crate::usage::safe_storage_key_from(password.as_bytes()))
     })
+}
+
+/// The email at `email_key` when the id at `id_key` is `identity`.
+fn matching_email(root: &Value, id_key: &str, email_key: &str, identity: &str) -> Option<String> {
+    let id = json_get(root, id_key)?.as_str()?.trim();
+    if !id.eq_ignore_ascii_case(identity) {
+        return None;
+    }
+    let email = json_get(root, email_key)?.as_str()?.trim();
+    (!email.is_empty()).then(|| email.to_string())
 }
 
 /// The first thing in `bytes` that looks like an email address.

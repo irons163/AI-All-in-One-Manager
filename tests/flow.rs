@@ -2073,3 +2073,74 @@ fn claude_code_usage_asks_for_a_new_sign_in_when_refresh_is_refused() {
     server.join().unwrap();
     assert_eq!(fs::read(home.join(".aiom/profiles/claude/old/credentials.json")).unwrap(), before);
 }
+
+// ---- Claude Code: identity from the credentials -----------------------------
+
+fn claude_creds(home: &Path, uuid: &str, access: &str) {
+    write(
+        &home.join(".claude/.credentials.json"),
+        &json!({"claudeAiOauth": {"accessToken": access, "refreshToken": "r", "expiresAt": (aiom::util::now_secs() + 3600) * 1000,
+            "scopes": ["user:inference", "user:profile"], "accountUuid": uuid}}),
+    );
+}
+
+fn claude_state(home: &Path, uuid: &str, email: &str) {
+    write(&home.join(".claude.json"), &json!({"oauthAccount": {"accountUuid": uuid, "emailAddress": email}, "numStartups": 3}));
+}
+
+#[test]
+fn claude_code_is_told_apart_by_its_credentials_not_a_stale_claude_json() {
+    let (dir, ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    claude_creds(home, "uuid-a", "at-a");
+    claude_state(home, "uuid-a", "a@x.io");
+    assert_eq!(claude.live_identity(&ctx).as_deref(), Some("uuid-a"));
+    assert_eq!(claude.live_label(&ctx).as_deref(), Some("a@x.io"));
+    let a = ops::adopt(&ctx, &claude).unwrap().unwrap();
+    assert_eq!(a.name, "a");
+
+    // Claude Code signs in as b; .claude.json has not caught up yet.
+    claude_creds(home, "uuid-b", "at-b");
+    assert_eq!(claude.live_identity(&ctx).as_deref(), Some("uuid-b"));
+    assert_eq!(claude.live_label(&ctx), None, "a's email is not b's");
+    let b = ops::adopt(&ctx, &claude).unwrap().unwrap();
+    assert!(b.created, "a new account, not an update of a");
+    assert_ne!(b.name, "a");
+    let saved_a = read(&home.join(".aiom/profiles/claude/a/credentials.json"));
+    assert_eq!(saved_a["claudeAiOauth"]["accessToken"], "at-a", "a keeps its own login");
+}
+
+#[test]
+fn claude_code_accounts_recorded_wrongly_are_corrected_from_their_snapshot() {
+    let (dir, ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    // Saved by an older aiom: credentials of uuid-b, .claude.json of a.
+    claude_creds(home, "uuid-b", "at-b");
+    claude_state(home, "uuid-a", "a@x.io");
+    ops::save(&ctx, &claude, "mixed", false, None).unwrap();
+    let mut meta = store::load_meta(&ctx, "claude", "mixed").unwrap().unwrap();
+    meta.identity = Some("a@x.io".into());
+    meta.label = None;
+    store::save_meta(&ctx, &meta).unwrap();
+
+    assert!(ops::reidentify(&ctx, &claude, "mixed").unwrap());
+    let meta = store::load_meta(&ctx, "claude", "mixed").unwrap().unwrap();
+    assert_eq!(meta.identity.as_deref(), Some("uuid-b"));
+    assert_eq!(meta.label, None, "the saved email belongs to another account");
+    assert!(!ops::reidentify(&ctx, &claude, "mixed").unwrap(), "nothing more to fix");
+
+    // A consistent snapshot keeps its email.
+    claude_creds(home, "uuid-c", "at-c");
+    claude_state(home, "uuid-c", "c@x.io");
+    ops::save(&ctx, &claude, "c", false, None).unwrap();
+    let mut meta = store::load_meta(&ctx, "claude", "c").unwrap().unwrap();
+    meta.identity = Some("c@x.io".into());
+    meta.label = None;
+    store::save_meta(&ctx, &meta).unwrap();
+    assert!(ops::reidentify(&ctx, &claude, "c").unwrap());
+    let meta = store::load_meta(&ctx, "claude", "c").unwrap().unwrap();
+    assert_eq!(meta.identity.as_deref(), Some("uuid-c"));
+    assert_eq!(meta.label.as_deref(), Some("c@x.io"));
+}

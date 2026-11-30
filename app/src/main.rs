@@ -270,8 +270,31 @@ struct Overview {
 /// snapshot. Each account (as of its last save) is tried once per launch, so
 /// an account whose snapshot holds no readable email is not re-read on every
 /// refresh. Failures only mean the account keeps showing its id.
-fn backfill_labels(ctx: &Ctx, providers: &[Provider]) {
+fn backfill_labels(ctx: &Ctx, providers: &[Provider]) -> Vec<String> {
+    static CHECKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static TRIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut notices = Vec::new();
+    // Accounts whose recorded identity their own snapshot contradicts are
+    // corrected first, once per launch, so the live login is matched right.
+    for p in providers {
+        let Ok(accounts) = store::list(ctx, &p.id) else { continue };
+        for meta in &accounts {
+            let key = format!("{}/{}", p.id, meta.name);
+            {
+                let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+                if checked.contains(&key) {
+                    continue;
+                }
+                checked.push(key);
+            }
+            if let Ok(true) = ops::reidentify(ctx, p, &meta.name) {
+                notices.push(format!(
+                    "{} 帳號「{}」依存檔裡的登入資料重新辨識，原本記錄的帳號不正確。",
+                    p.name, meta.name
+                ));
+            }
+        }
+    }
     for p in providers.iter().filter(|p| !p.label.is_empty()) {
         let Ok(accounts) = store::list(ctx, &p.id) else { continue };
         for meta in accounts.iter().filter(|m| m.label.is_none()) {
@@ -286,6 +309,7 @@ fn backfill_labels(ctx: &Ctx, providers: &[Provider]) {
             let _ = ops::backfill_label(ctx, p, &meta.name);
         }
     }
+    notices
 }
 
 /// The state of every provider. Any live login that is not saved yet is saved
@@ -293,9 +317,8 @@ fn backfill_labels(ctx: &Ctx, providers: &[Provider]) {
 #[tauri::command(async)]
 fn overview() -> Result<Overview, String> {
     run(|ctx, providers| {
-        let mut notices = Vec::new();
+        let mut notices = backfill_labels(ctx, providers);
         let mut warnings = Vec::new();
-        backfill_labels(ctx, providers);
         for p in providers {
             match ops::adopt(ctx, p) {
                 Ok(Some(adopted)) => {

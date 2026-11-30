@@ -597,6 +597,21 @@ pub fn run(cli: Cli, ctx: &Ctx) -> Result<()> {
         Cmd::Adopt { provider } => {
             let mut any = false;
             for p in selected(&providers, &provider)? {
+                // First correct accounts whose recorded identity their own
+                // snapshot contradicts, so the live login is matched right.
+                for meta in store::list(ctx, &p.id)? {
+                    if ops::reidentify(ctx, p, &meta.name)? {
+                        any = true;
+                        let now = store::load_meta(ctx, &p.id, &meta.name)?;
+                        let who = now.as_ref().and_then(|m| m.shown()).unwrap_or_default();
+                        println!(
+                            "{} {}: account '{}' is really {who} (by its saved credentials)",
+                            paint.yellow("fixed:"),
+                            p.name,
+                            meta.name
+                        );
+                    }
+                }
                 for meta in store::list(ctx, &p.id)?.iter().filter(|m| m.label.is_none()) {
                     if let Some(label) = ops::backfill_label(ctx, p, &meta.name)? {
                         any = true;
