@@ -1990,3 +1990,86 @@ fn codex_usage_asks_for_a_new_sign_in_when_refresh_is_refused() {
     server.join().unwrap();
     assert_eq!(fs::read(home.join(".aiom/profiles/codex/old/auth.json")).unwrap(), before, "unchanged");
 }
+
+// ---- Claude Code: refreshing expired saved logins ----------------------------
+
+fn claude_login(home: &Path, email: &str, access: &str, refresh: &str, expires_ms: u64) {
+    write(
+        &home.join(".claude/.credentials.json"),
+        &json!({"claudeAiOauth": {"accessToken": access, "refreshToken": refresh, "expiresAt": expires_ms,
+            "scopes": ["user:inference", "user:profile"], "subscriptionType": "pro"}}),
+    );
+    write(&home.join(".claude.json"), &json!({"oauthAccount": {"emailAddress": email}}));
+}
+
+#[test]
+fn claude_code_usage_refreshes_an_expired_saved_login() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    let far = (aiom::util::now_secs() + 3600) * 1000;
+    claude_login(home, "old@x.io", "at-old", "rt-old", 1_000);
+    ops::save(&ctx, &claude, "old", false, None).unwrap();
+    claude_login(home, "live@x.io", "at-live", "rt-live", far);
+    ops::save(&ctx, &claude, "live", false, None).unwrap();
+
+    let (url, server) = routes_server(
+        3,
+        vec![
+            ("/v1/oauth/token", "200 OK", json!({"access_token": "at-new", "refresh_token": "rt-new", "expires_in": 28800, "scope": "user:inference user:profile"})),
+            ("/api/oauth/usage", "200 OK", json!({"five_hour": {"utilization": 40.0, "resets_at": "2026-12-01T00:00:00Z"}})),
+        ],
+    );
+    ctx.set_var("AIOM_CLAUDE_TOKEN_URL", &format!("{url}/v1/oauth/token"));
+    ctx.set_var("AIOM_CLAUDE_USAGE_URL", &format!("{url}/api/oauth/usage"));
+
+    let reports = usage::accounts(&ctx, &claude).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let AccountUsage::Ok { usage } = by("old") else { panic!("{:?}", by("old")) };
+    assert_eq!(usage.windows[0].used_percent, 40.0);
+    assert!(matches!(by("live"), AccountUsage::Ok { .. }));
+    let seen = server.join().unwrap();
+    let refreshes: Vec<&String> = seen.iter().filter(|s| s.starts_with("/v1/oauth/token")).collect();
+    assert_eq!(refreshes.len(), 1, "the live login is left to Claude Code");
+    let body: Value = serde_json::from_str(refreshes[0].split_once(' ').unwrap().1).unwrap();
+    assert_eq!(body["grant_type"], "refresh_token");
+    assert_eq!(body["refresh_token"], "rt-old");
+    assert_eq!(body["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+    assert_eq!(body["scope"], "user:inference user:profile");
+
+    let saved = read(&home.join(".aiom/profiles/claude/old/credentials.json"));
+    assert_eq!(saved["claudeAiOauth"]["accessToken"], "at-new");
+    assert_eq!(saved["claudeAiOauth"]["refreshToken"], "rt-new");
+    assert!(saved["claudeAiOauth"]["expiresAt"].as_u64().unwrap() > aiom::util::now_secs() * 1000);
+    assert_eq!(saved["claudeAiOauth"]["subscriptionType"], "pro");
+    assert_eq!(read(&home.join(".claude/.credentials.json"))["claudeAiOauth"]["refreshToken"], "rt-live");
+}
+
+#[test]
+fn claude_code_usage_asks_for_a_new_sign_in_when_refresh_is_refused() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    claude_login(home, "old@x.io", "at-old", "rt-old", 1_000);
+    ops::save(&ctx, &claude, "old", false, None).unwrap();
+    claude_login(home, "live@x.io", "at-live", "rt-live", (aiom::util::now_secs() + 3600) * 1000);
+    ops::save(&ctx, &claude, "live", false, None).unwrap();
+    let before = fs::read(home.join(".aiom/profiles/claude/old/credentials.json")).unwrap();
+
+    let (url, server) = routes_server(
+        2,
+        vec![
+            ("/v1/oauth/token", "400 Bad Request", json!({"error": "invalid_grant", "error_description": "Refresh token not found or invalid"})),
+            ("/api/oauth/usage", "200 OK", json!({"five_hour": {"utilization": 1.0}})),
+        ],
+    );
+    ctx.set_var("AIOM_CLAUDE_TOKEN_URL", &format!("{url}/v1/oauth/token"));
+    ctx.set_var("AIOM_CLAUDE_USAGE_URL", &format!("{url}/api/oauth/usage"));
+    let reports = usage::accounts(&ctx, &claude).unwrap().unwrap();
+    let old = reports.iter().find(|r| r.name == "old").unwrap();
+    assert_eq!(old.usage, AccountUsage::Unavailable { reason: format!("{} (invalid_grant)", usage::RELOGIN) });
+    server.join().unwrap();
+    assert_eq!(fs::read(home.join(".aiom/profiles/claude/old/credentials.json")).unwrap(), before);
+}

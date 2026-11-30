@@ -236,6 +236,7 @@ Codex 的做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號�
 - **只讀**：使用中的帳號用目前的登入（最新），其他帳號用存檔；只在記憶體裡讀取，不會刷新或改寫任何憑證。
 - 每個帳號的憑證只送到該服務自己的伺服器（OpenAI 或 Anthropic），經由 `curl` 的標準輸入傳遞，不會出現在指令列上；解密 Claude Desktop 存檔的金鑰只在記憶體中使用。
 - **Codex**：存檔的登入過期（約 10 天）時，AIOM 會照 Codex CLI 的方式（開源 Codex 的公開用戶端 ID）向 `auth.openai.com` 換新 token，**立刻寫回該帳號的存檔**再查額度；使用中的那份登入留給 Codex 自己換新。refresh token 是一次性的：換新後舊的失效，所以若其他工具（例如 CodexPoolManager）也存了同一份登入，它那份會失效。換新被拒（例如那份登入已在別處換新或登出）時，會顯示原因並提供「重新登入」按鈕，存檔不變。
+- **Claude Code**：同樣的做法——存檔的登入過期（access token 只有幾小時）時，照 Claude Code 的方式（它的公開用戶端 ID）向 `platform.claude.com` 換新、立刻寫回存檔再查；使用中的那份留給 Claude Code。換新被拒時顯示原因與「重新登入」按鈕。
 - 其他服務的存檔登入過期或已在別處登出時，會顯示「已過期」。切換到那個帳號用一次，Codex 或 Claude 就會更新登入。
 - 這些都不是 OpenAI、Anthropic、Google、xAI 公開文件中的 API，日後可能變動。
 

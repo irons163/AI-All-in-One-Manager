@@ -16,8 +16,14 @@ use serde_json::Value;
 /// of the open-source Codex CLI it refreshes it as.
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-pub const CODEX_RELOGIN: &str =
-    "the saved login can no longer be refreshed; sign in to this account again";
+/// The reason shown when a saved login can no longer be refreshed (the
+/// service's error code may follow in parentheses).
+pub const RELOGIN: &str = "the saved login can no longer be refreshed; sign in to this account again";
+pub const CODEX_RELOGIN: &str = RELOGIN;
+/// Where Claude Code refreshes its login, and the public client id of
+/// Claude Code it refreshes it as.
+pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_CODE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// ChatGPT's endpoint the Codex CLI and app use for their usage display.
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// Anthropic's endpoint Claude Code's `/usage` and the Claude apps use.
@@ -211,7 +217,17 @@ fn prepare(
             let present = artifacts.iter().filter(|id| p.artifacts.iter().any(|a| &a.id == *id));
             for artifact in present {
                 match load(artifact) {
-                    Ok(Some(data)) => return claude_code_query(&data, now),
+                    Ok(Some(data)) => {
+                        return match claude_code_query(&data, now) {
+                            // A saved login that is not in use: refresh it as
+                            // Claude Code would and keep the new tokens.
+                            Query::Done(AccountUsage::Expired) if !ops::is_live_account(ctx, p, meta, active) => {
+                                let url = ctx.var("AIOM_CLAUDE_TOKEN_URL").unwrap_or(CLAUDE_TOKEN_URL);
+                                claude_code_refresh(ctx, p, meta, artifact, &data, url, now)
+                            }
+                            query => query,
+                        }
+                    }
                     Ok(None) => {}
                     Err(err) => return failed(format!("{err:#}")),
                 }
@@ -909,6 +925,84 @@ fn claude_desktop_query(snapshot: &[u8], key: &[u8; 16], now: u64) -> Query {
 }
 
 /// Claude Code's credentials: `{"claudeAiOauth": {"accessToken", "expiresAt" (ms), "subscriptionType"}}`.
+/// Refresh a saved Claude Code login (`claudeAiOauth`), save the new tokens
+/// in the account's snapshot right away, and ask for usage with them.
+fn claude_code_refresh(
+    ctx: &Ctx,
+    p: &Provider,
+    meta: &Meta,
+    artifact: &str,
+    credentials: &[u8],
+    url: &str,
+    now: u64,
+) -> Query {
+    let Ok(mut json) = serde_json::from_slice::<Value>(credentials) else {
+        return failed("the saved Claude Code login is not valid JSON");
+    };
+    let oauth = &json["claudeAiOauth"];
+    let Some(refresh) = oauth["refreshToken"].as_str().filter(|t| !t.is_empty()) else {
+        return Query::Done(AccountUsage::Expired);
+    };
+    let scopes: Vec<&str> = oauth["scopes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh,
+        "client_id": CLAUDE_CODE_CLIENT_ID,
+    });
+    if !scopes.is_empty() {
+        body["scope"] = Value::from(scopes.join(" "));
+    }
+    let headers = [("Content-Type", "application/json"), ("Accept", "application/json")];
+    let fresh = match util::http_post(url, &headers, &body.to_string(), TIMEOUT_SECS) {
+        Ok((200, resp)) => match serde_json::from_slice::<Value>(&resp) {
+            Ok(json) => json,
+            Err(_) => return failed("the login service answered with something other than JSON"),
+        },
+        Ok((400 | 401, resp)) => return relogin(&resp),
+        Ok((code, resp)) => return failed(service_error(code, &resp)),
+        Err(err) => return failed(format!("{err:#}")),
+    };
+    let Some(access) = fresh["access_token"].as_str() else {
+        return failed("the login service did not return an access token");
+    };
+    let oauth = &mut json["claudeAiOauth"];
+    oauth["accessToken"] = Value::from(access);
+    if let Some(refresh) = fresh["refresh_token"].as_str() {
+        oauth["refreshToken"] = Value::from(refresh);
+    }
+    if let Some(secs) = fresh["expires_in"].as_u64() {
+        oauth["expiresAt"] = Value::from((now + secs) * 1000);
+    }
+    if let Some(scope) = fresh["scope"].as_str() {
+        oauth["scopes"] = Value::from(scope.split_whitespace().collect::<Vec<_>>());
+    }
+    let Ok(bytes) = serde_json::to_vec(&json) else {
+        return failed("could not write the refreshed login");
+    };
+    if let Err(err) = ops::save_account_artifact(ctx, p, &meta.name, artifact, &bytes) {
+        return failed(format!("the login was refreshed but could not be saved: {err:#}"));
+    }
+    claude_code_query(&bytes, now)
+}
+
+/// A refused refresh (invalid_grant, a reused or revoked token): only a new
+/// sign-in helps. Keeps the service's error code for the message.
+fn relogin(resp: &[u8]) -> Query {
+    let why = serde_json::from_slice::<Value>(resp).ok().and_then(|j| {
+        j.pointer("/error/code")
+            .or_else(|| j.pointer("/error/type"))
+            .or_else(|| j.pointer("/error"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    Query::Done(AccountUsage::Unavailable {
+        reason: match why {
+            Some(why) => format!("{RELOGIN} ({why})"),
+            None => RELOGIN.into(),
+        },
+    })
+}
+
 fn claude_code_query(credentials: &[u8], now: u64) -> Query {
     let Ok(json) = serde_json::from_slice::<Value>(credentials) else {
         return failed("the saved Claude Code login is not valid JSON");
@@ -1015,20 +1109,7 @@ fn codex_refresh(
             Err(_) => return failed("the login service answered with something other than JSON"),
         },
         // invalid_grant, refresh_token_reused, …: only a new sign-in helps.
-        Ok((400 | 401, resp)) => {
-            let why = serde_json::from_slice::<Value>(&resp).ok().and_then(|j| {
-                j.pointer("/error/code")
-                    .or_else(|| j.pointer("/error"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-            return Query::Done(AccountUsage::Unavailable {
-                reason: match why {
-                    Some(why) => format!("{CODEX_RELOGIN} ({why})"),
-                    None => CODEX_RELOGIN.into(),
-                },
-            });
-        }
+        Ok((400 | 401, resp)) => return relogin(&resp),
         Ok((code, resp)) => return failed(service_error(code, &resp)),
         Err(err) => return failed(format!("{err:#}")),
     };
