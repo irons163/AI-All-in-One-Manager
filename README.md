@@ -212,7 +212,7 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 **Claude Desktop、Claude Code**：5 小時與每週額度（方案有分模型的每週額度時，也會顯示 Opus、Sonnet 各自的用量）、何時重置、方案（Pro、Max…）。做法和 Claude Code 的 `/usage` 相同：向 `https://api.anthropic.com/api/oauth/usage` 查詢。Claude Desktop 的登入以這台 Mac 鑰匙圈裡的「Claude Safe Storage」加密，AIOM 要先讀出這把金鑰才能解開存檔，所以**第一次查詢時 macOS 可能會詢問 `security` 能否存取「Claude Safe Storage」**，按「允許」即可（按「拒絕」只會讓 Claude 的額度顯示查詢失敗）。
 
 - 視窗：打開「Codex」或「Claude Desktop」頁就會自動查詢，結果保留 5 分鐘；按「已儲存的帳號」右邊的「更新額度」可立即重新查詢。
-**Antigravity**：每個模型各自的剩餘額度與重置時間。它的 Google 登入存在鑰匙圈，access token 大約一小時過期，而 Antigravity 只在記憶體裡更新、用過才寫回鑰匙圈。AIOM **只在存檔的 token 還沒過期時才查**，不會自己去換新的 token；過期時會顯示「打開 Antigravity 更新登入後就能查」。所以要看得到數字，通常得先在 Antigravity 裡用過一次。查詢向 Google 的 `https://cloudcode-pa.googleapis.com/v1internal`（和 Gemini CLI 相同的後端）。
+**Antigravity**：方案（例如 Pro），以及和 Antigravity 的「View Usage」相同的額度：Gemini 模型、Claude 與 GPT 模型各自的 5 小時與每週限制，含已用百分比與重置時間。這是**問你 Mac 上正在執行的 Antigravity**：透過它寫給本機程式的 `~/.gemini/antigravity/daemon/hub_*.json`（連接埠與本機 CSRF 驗證碼）呼叫它語言服務的 `GetUserStatus` 與 `RetrieveUserQuotaSummary`，完全不連外、也不使用任何 token。所以只查得到 **Antigravity 目前登入的帳號**，而且 Antigravity 要開著；其他存著的帳號切換過去就看得到。（直接向 Google 查詢行不通：它把外部程式當成 Gemini CLI 拒絕，或缺少只有 Antigravity 拿得到的專案 ID。）
 
 **Gemini CLI**：和 Antigravity 同一個 Google 後端，顯示每個模型的剩餘額度與方案；同樣**只在 `oauth_creds.json` 的 token 還沒過期時才查**（Gemini CLI 執行時會更新並寫回）。注意：Google 已停止讓個人帳號透過 Gemini CLI 使用免費方案，這類帳號會直接顯示 Google 的說明（請改用 Antigravity），沒有額度可查。
 

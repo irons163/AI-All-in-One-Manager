@@ -980,10 +980,6 @@ fn antigravity_without_keychain_access_manages_nothing() {
 
 /// A fake Google Code Assist server: answers loadCodeAssist then
 /// retrieveUserQuota, and records the bearer tokens it saw.
-fn code_assist_server(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
-    code_assist_server_with(requests, json!({"cloudaicompanionProject": "proj-123"}))
-}
-
 fn code_assist_server_with(requests: usize, load: Value) -> (String, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1035,52 +1031,157 @@ fn code_assist_server_with(requests: usize, load: Value) -> (String, std::thread
     (base, handle)
 }
 
-#[test]
-fn antigravity_usage_reads_a_live_keychain_token() {
-    use aiom::usage::{self, AccountUsage};
-    let dir = tempfile::tempdir().unwrap();
-    let mut ctx = Ctx::for_test(dir.path(), true);
-    let (base, server) = code_assist_server(2);
-    ctx.set_var("AIOM_CODE_ASSIST_URL", &base);
-    let agy = get(&ctx, "antigravity");
-
-    let far = "2099-01-01T00:00:00Z";
-    let login = json!({
-        "token": {"access_token": "live-token", "expiry": far},
-        "id_token_email": "me@gmail.com"
+/// A fake Antigravity language server: answers GetUserStatus and
+/// RetrieveUserQuotaSummary (404 when `summary` is None), and records the
+/// method and CSRF token of each request.
+fn agy_local_server(status: Value, summary: Option<Value>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut path, mut csrf, mut len) = (String::new(), String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("POST ") {
+                    path = rest.split(' ').next().unwrap_or_default().to_string();
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("x-codeium-csrf-token: ") {
+                    csrf = v.trim().to_string();
+                }
+                if let Some(v) = lower.strip_prefix("content-length: ") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let (status_line, text) = if path.ends_with("/GetUserStatus") {
+                ("200 OK", status.to_string())
+            } else {
+                match &summary {
+                    Some(s) => ("200 OK", s.to_string()),
+                    None => ("404 Not Found", "404 page not found".to_string()),
+                }
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .unwrap();
+            seen.push(format!("{} {csrf}", path.rsplit('/').next().unwrap_or_default()));
+        }
+        seen
     });
-    let value = format!("go-keyring-base64:{}", b64(login.to_string().as_bytes()));
-    ctx.secrets.set("gemini", "antigravity", &value).unwrap();
-    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    (port, handle)
+}
 
-    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
-    assert_eq!(
-        server.join().unwrap(),
-        ["/v1internal:loadCodeAssist live-token", "/v1internal:retrieveUserQuota live-token"]
-    );
-    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
-    assert!(usage.limit_reached, "flash is empty");
-    // Two buckets with a fraction; the one without is dropped.
-    assert_eq!(usage.windows.len(), 2);
-    assert_eq!(usage.windows[0].scope.as_deref(), Some("Gemini 3 Pro"));
-    assert_eq!(usage.windows[0].used_percent.round(), 20.0);
-    assert_eq!(usage.windows[1].scope.as_deref(), Some("Gemini Flash"));
-    assert_eq!(usage.windows[1].used_percent, 100.0);
+fn agy_summary() -> Value {
+    json!({"response": {"groups": [
+        {"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.65, "resetTime": "2026-12-03T07:03:20Z"},
+            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.9, "resetTime": "2026-11-30T08:54:13Z"}
+        ]},
+        {"displayName": "Claude and GPT models", "buckets": [
+            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.96, "resetTime": "2026-12-06T12:45:27Z"},
+            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+        ]}
+    ]}})
+}
+
+fn agy_status(email: &str) -> Value {
+    let model = |label: &str, fraction: f64, reset: &str| {
+        json!({"label": label, "modelId": label.to_lowercase(), "quotaInfo": {"remainingFraction": fraction, "resetTime": reset}})
+    };
+    json!({"userStatus": {
+        "email": email,
+        "planStatus": {"planInfo": {"planName": "Pro"}},
+        "cascadeModelConfigData": {"clientModelConfigs": [
+            model("Gemini 4 Neon (High)", 0.75, "2026-12-01T08:00:00Z"),
+            model("Gemini 3.8 Flash (Low)", 0.75, "2026-12-01T08:00:00Z"),
+            model("Orchestrator (Neon)", 0.75, "2026-12-01T08:00:00Z"),
+            model("Claude Opus 5.5 (High)", 1.0, "2026-12-01T09:00:00Z"),
+            model("GPT-OSS 120B (Medium)", 1.0, "2026-12-01T09:00:00Z"),
+            {"label": "No quota model"}
+        ]}
+    }})
 }
 
 #[test]
-fn antigravity_usage_skips_an_expired_keychain_token() {
+fn antigravity_usage_asks_the_running_app() {
     use aiom::usage::{self, AccountUsage};
     let dir = tempfile::tempdir().unwrap();
     let ctx = Ctx::for_test(dir.path(), true);
     let agy = get(&ctx, "antigravity");
-    let login = json!({"token": {"access_token": "old", "expiry": "2000-01-01T00:00:00Z"}, "id_token_email": "me@gmail.com"});
-    let value = format!("go-keyring-base64:{}", b64(login.to_string().as_bytes()));
-    ctx.secrets.set("gemini", "antigravity", &value).unwrap();
+    agy_login(&ctx, "alice");
     ops::adopt(&ctx, &agy).unwrap().unwrap();
-    // No server: an expired token must not make any network call.
+    agy_login(&ctx, "bob");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    ops::switch(&ctx, &agy, "alice", false).unwrap();
+
+    let (port, server) = agy_local_server(agy_status("Alice@gmail.com"), Some(agy_summary()));
+    write(
+        &dir.path().join(format!(".gemini/antigravity/daemon/hub_{port}.json")),
+        &json!({"pid": 1, "httpsPort": 1, "httpPort": port, "lsVersion": "2.36.0", "csrfToken": "csrf-1"}),
+    );
     let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
-    assert!(matches!(reports[0].usage, AccountUsage::Expired));
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let AccountUsage::Ok { usage } = by("alice") else { panic!("{:?}", by("alice")) };
+    assert_eq!(server.join().unwrap(), ["GetUserStatus csrf-1", "RetrieveUserQuotaSummary csrf-1"]);
+    assert_eq!(usage.plan.as_deref(), Some("Pro"));
+    // The summary's 5-hour and weekly limits per group, 5-hour first.
+    let shown: Vec<(u64, String, u64)> = usage
+        .windows
+        .iter()
+        .map(|w| (w.minutes, w.scope.clone().unwrap(), w.used_percent.round() as u64))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (300, "Gemini Models".into(), 10),
+            (10_080, "Gemini Models".into(), 35),
+            (300, "Claude and GPT models".into(), 0),
+            (10_080, "Claude and GPT models".into(), 4),
+        ]
+    );
+    assert_eq!(usage.windows[2].resets_at, None, "a full limit has no reset time");
+    // The other account is not signed in to Antigravity: not asked.
+    assert_eq!(
+        by("bob"),
+        AccountUsage::Unavailable { reason: usage::ANTIGRAVITY_NOT_LIVE.into() }
+    );
+}
+
+#[test]
+fn antigravity_usage_when_the_app_is_closed_or_on_another_account() {
+    use aiom::usage::{self, parse_antigravity_status, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx::for_test(dir.path(), true);
+    let agy = get(&ctx, "antigravity");
+    agy_login(&ctx, "alice");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    // No registration: Antigravity is not running.
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    assert_eq!(reports[0].usage, AccountUsage::Unavailable { reason: usage::ANTIGRAVITY_CLOSED.into() });
+    // A registration left behind by an Antigravity that quit.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    write(
+        &dir.path().join(format!(".gemini/antigravity/daemon/hub_{free}.json")),
+        &json!({"httpPort": free, "csrfToken": "x"}),
+    );
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    assert_eq!(reports[0].usage, AccountUsage::Unavailable { reason: usage::ANTIGRAVITY_CLOSED.into() });
+    assert_eq!(
+        parse_antigravity_status(&agy_status("someone@else.io"), "alice@gmail.com"),
+        AccountUsage::Unavailable { reason: usage::ANTIGRAVITY_OTHER.into() }
+    );
 }
 
 // ---- Gemini CLI and Grok usage ----------------------------------------------
@@ -1734,4 +1835,26 @@ fn opencode_without_its_cli_stops_the_service_with_the_apps_copy() {
     ops::switch(&ctx, &oc, "alice", false).unwrap();
     assert_eq!(ctx.apps.log(), ["run opencode-cli service stop", "run opencode-cli service start"]);
     assert_eq!(opencode_live_token(home), "tok-a");
+}
+
+#[test]
+fn antigravity_usage_falls_back_to_model_quotas_without_a_summary() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx::for_test(dir.path(), true);
+    let agy = get(&ctx, "antigravity");
+    agy_login(&ctx, "alice");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    let (port, server) = agy_local_server(agy_status("alice@gmail.com"), None);
+    write(
+        &dir.path().join(format!(".gemini/antigravity/daemon/hub_{port}.json")),
+        &json!({"httpPort": port, "csrfToken": "csrf-2"}),
+    );
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
+    server.join().unwrap();
+    assert_eq!(usage.windows.len(), 2, "models sharing a quota become one window");
+    assert_eq!(usage.windows[0].scope.as_deref(), Some("Gemini · Orchestrator"));
+    assert_eq!(usage.windows[0].used_percent.round(), 25.0);
+    assert_eq!(usage.windows[1].scope.as_deref(), Some("Claude · GPT-OSS"));
 }

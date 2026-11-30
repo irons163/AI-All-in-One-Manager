@@ -664,13 +664,18 @@ button.small {
   color: var(--warn);
 }
 
-.usage .limit {
+.usage .limits {
   display: grid;
-  grid-template-columns: 5.2em 84px 3.2em minmax(0, auto);
+  grid-template-columns: max-content 84px 3.2em minmax(0, max-content);
   align-items: center;
   justify-content: start;
-  gap: 8px;
+  gap: 5px 10px;
   white-space: nowrap;
+}
+
+/* Each row's cells sit directly in the shared grid above. */
+.usage .limit {
+  display: contents;
 }
 
 .usage .label {

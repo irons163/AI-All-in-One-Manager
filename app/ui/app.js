@@ -208,6 +208,8 @@ function planName(plan) {
 }
 
 function windowName(minutes) {
+  // 0: a quota without a fixed window length (Antigravity, budgets).
+  if (!minutes) return '';
   if (minutes === 300) return '5 小時';
   if (minutes === 10080) return '每週';
   if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
@@ -242,6 +244,16 @@ function ensureUsage(p, { force = false } = {}) {
     .finally(() => { if (current()?.id === p.id) drawMain(); });
 }
 
+// Chinese for the reasons the backend gives when usage cannot be shown.
+const REASONS = {
+  'only the account signed in to Antigravity right now can be checked; switch to it to see its usage':
+    '只能查目前在 Antigravity 裡登入的帳號；切換到這個帳號就看得到。',
+  "open Antigravity to see this account's usage": '打開 Antigravity 才查得到這個帳號的額度。',
+  'Antigravity is signed in to another account right now': 'Antigravity 目前登入的是另一個帳號。',
+  'no saved login': '沒有存檔的登入。',
+  'no OpenCode Go subscription and no Console budgets on this workspace': '沒有 OpenCode Go 訂閱，這個工作區也沒有設定 Console 預算。',
+};
+
 function drawUsage(p, a) {
   if (!p.usage) return '';
   const entry = state.usage[p.id];
@@ -256,7 +268,7 @@ function drawUsage(p, a) {
       : '切換過去使用一次就會更新';
     return `<div class="usage note warn">這個帳號存檔的登入已過期或已登出，查不到額度。${how}。</div>`;
   }
-  if (r.state === 'unavailable') return `<div class="usage note">${esc(r.reason)}</div>`;
+  if (r.state === 'unavailable') return `<div class="usage note">${esc(REASONS[r.reason] || r.reason)}</div>`;
   if (r.state === 'failed') return `<div class="usage note warn" title="${esc(r.error)}">查詢額度失敗：${esc(r.error)}</div>`;
   const u = r.usage;
   const plan = planName(u.plan) ? `<span class="chip">${esc(planName(u.plan))}</span>` : '';
@@ -264,13 +276,16 @@ function drawUsage(p, a) {
   const windows = u.windows.map((w) => {
     const pct = Math.max(0, Math.min(100, w.used_percent));
     const level = pct >= 100 ? 'full' : pct >= 80 ? 'high' : '';
+    // Always four cells, even without a reset time: the rows share one grid.
     const reset = w.resets_at
       ? `<span class="reset" title="${esc(when(w.resets_at))}">${esc(timeUntil(w.resets_at))}重置</span>`
-      : '';
+      : '<span class="reset"></span>';
     const per = { day: '日', week: '週', month: '月' };
     const scope = w.scope === 'on-demand'
       ? '按量付費'
       : (w.scope || '')
+        .replace(/^Gemini Models$/, 'Gemini 模型')
+        .replace(/^Claude and GPT models$/, 'Claude 與 GPT 模型')
         .replace(/^Go rolling$/, 'Go 滾動')
         .replace(/^Go monthly$/, 'Go 每月')
         .replace(/^budget (\S+) per (\w+)$/, (_, amount, p) => `預算 ${amount}（每${per[p] || p}）`);
@@ -306,7 +321,10 @@ function drawUsage(p, a) {
   const none = p.id === 'grok'
     ? 'Grok 只回報按量付費的用量，不提供 SuperGrok 方案額度；目前沒有設定按量付費上限。'
     : '沒有回報額度限制';
-  return `<div class="usage">${chips}${windows || `<span class="muted">${esc(none)}</span>`}</div>`;
+  // One grid for all rows, so the name column is as wide as the longest
+  // name and the bars line up.
+  const limits = windows ? `<div class="limits">${windows}</div>` : `<span class="muted">${esc(none)}</span>`;
+  return `<div class="usage">${chips}${limits}</div>`;
 }
 
 function usageHeader(p) {

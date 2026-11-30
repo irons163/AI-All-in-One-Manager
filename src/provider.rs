@@ -82,9 +82,11 @@ pub enum UsageApi {
         keychain_service: String,
         keychain_account: String,
     },
-    /// Google Code Assist usage (Antigravity), with the token in the
-    /// keychain artifact `artifact`.
-    Antigravity { artifact: String },
+    /// Asked of the running Antigravity on this Mac: its language server's
+    /// GetUserStatus, reached through the registration it writes in
+    /// `daemon_dir` (port and local CSRF token). Only the account signed in
+    /// to Antigravity right now can be checked.
+    AntigravityLocal { daemon_dir: PathBuf },
     /// Google Code Assist usage (Gemini CLI), with the token in the first
     /// of `artifacts` present (keychain or `oauth_creds.json`).
     GeminiCli { artifacts: Vec<String> },
@@ -627,8 +629,8 @@ fn antigravity(ctx: &Ctx) -> Provider {
             key: "id_token_email".into(),
         }],
         label: Vec::new(),
-        usage: Some(UsageApi::Antigravity {
-            artifact: "keychain-login".into(),
+        usage: Some(UsageApi::AntigravityLocal {
+            daemon_dir: ctx.home.join(".gemini/antigravity/daemon"),
         }),
         service: None,
         builtin: true,
