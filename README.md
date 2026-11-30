@@ -73,6 +73,10 @@ xAI 的 Grok Bot 桌面 App（Anysphere 製作的 Electron App，bundle id `com.
 - 帳號以 Grok Bot 的帳號 ID（`grok|user_…`）辨識，畫面上顯示**信箱**：信箱在 Grok Bot 以這台 Mac 鑰匙圈「Grok Bot Safe Storage」加密的帳號資料裡，AIOM 在記憶體中解開來讀（未使用中的帳號從存檔讀，只讀不改）。**第一次時 macOS 可能會詢問 `security` 能否存取「Grok Bot Safe Storage」**，按「允許」即可；拒絕的話只是改顯示帳號 ID。
 - Grok Bot 的 Computer Use 服務是獨立程式，切換時不會被關閉。
 
+### OpenCode 桌面 App（OpenCode.app）
+
+OpenCode 的桌面 App（bundle id `ai.opencode.desktop`）內建一份 OpenCode CLI，啟動時跑的是同一個背景服務、讀的是同一個 `opencode.db`，所以它和 CLI **共用登入**，都由 `opencode` 這個 provider 管理。App 開著時，AIOM 切換 OpenCode 帳號會先正常關閉它（連同它的背景服務），換好登入後再重新開啟；App 會自己把服務啟動起來。登入新帳號仍用 `opencode auth login`。只裝了 App、沒裝 CLI 時，AIOM 會改用 App 內建的 `opencode-cli` 停止背景服務。
+
 ### Codex App（ChatGPT.app）
 
 OpenAI 的 Codex 桌面 App（安裝後叫 **ChatGPT.app**，舊版叫 Codex.app）和 Codex CLI 共用 `~/.codex/auth.json`，並在執行中把登入留在記憶體。所以 Codex App 開著時，AIOM 切換 `codex` 帳號或用 `codex login` 登入新帳號，都會先正常關閉它，換好登入後再自動重新開啟；App 沒開就不會去開它。App 裡進行中的工作會被中斷，AIOM 會先跳出確認。第一次 macOS 會詢問是否允許 AIOM（或從終端機登入時的「終端機」）控制 ChatGPT，請按允許。在終端機裡執行中的 `codex` 工作階段仍要自己重新啟動。
@@ -161,7 +165,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | `gemini` | `~/.gemini/oauth_creds.json`、`google_accounts.json`、`.env`、`settings.json` 裡的認證方式欄位；macOS 另含 Keychain 的 `gemini-cli-oauth` | `GEMINI_CLI_HOME` |
 | `grok` | `~/.grok/auth.json` | `GROK_HOME` |
 | `grok-bot` | Grok Bot 桌面 App 的登入（見上方「Grok Bot」），切換時會關閉並重新開啟 Grok Bot | — |
-| `opencode` | OpenCode 2.x：`~/.local/share/opencode/opencode.db` 裡的登入資料表（`account`、`control_account`、`credential`、`account_state`），對話與專案等其他資料表不動；切換時會先用 `opencode service stop` 停止背景服務，換好後再 `opencode service start`。1.x 的 `~/.local/share/opencode/auth.json` 也一併管理 | `XDG_DATA_HOME`、`XDG_STATE_HOME` |
+| `opencode` | OpenCode 2.x（CLI 與桌面 App 共用）：`~/.local/share/opencode/opencode.db` 裡的登入資料表（`account`、`control_account`、`credential`、`account_state`），對話與專案等其他資料表不動；切換時會先用 `opencode service stop` 停止背景服務，換好後再 `opencode service start`。1.x 的 `~/.local/share/opencode/auth.json` 也一併管理 | `XDG_DATA_HOME`、`XDG_STATE_HOME` |
 
 執行 `aiom providers` 可以看到在你的機器上實際解析出的路徑，以及每一項目前是否存在。
 

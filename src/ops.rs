@@ -40,9 +40,8 @@ fn with_app_closed<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<(T, bool)> {
     let Some(app) = &p.app else {
-        return with_service_stopped(ctx, p, f).map(|value| (value, false));
+        return with_service_stopped(ctx, p, true, f).map(|value| (value, false));
     };
-    let f = || with_service_stopped(ctx, p, f);
     let was_running = ctx.apps.is_running(&app.bundle_id)?;
     if was_running {
         ctx.apps.quit(&app.bundle_id)?;
@@ -63,11 +62,12 @@ fn with_app_closed<T>(
             std::thread::sleep(Duration::from_millis(250));
         }
     }
-    let result = f();
     let start = match relaunch {
         Relaunch::Always => true,
         Relaunch::IfWasRunning => was_running,
     };
+    // An app that comes back starts its own background service.
+    let result = with_service_stopped(ctx, p, !start, f);
     let mut started = false;
     if start {
         match ctx.apps.launch(&app.bundle_id) {
@@ -85,9 +85,15 @@ fn with_app_closed<T>(
 }
 
 /// Run `f` with the provider's background service stopped, if it has one
-/// and it is running, and start the service again afterwards. If it does
-/// not stop within `QUIT_TIMEOUT`, nothing is changed.
-fn with_service_stopped<T>(ctx: &Ctx, p: &Provider, f: impl FnOnce() -> Result<T>) -> Result<T> {
+/// and it is running, and start the service again afterwards when
+/// `restart` (an app about to start runs its own). If it does not stop
+/// within `QUIT_TIMEOUT`, nothing is changed.
+fn with_service_stopped<T>(
+    ctx: &Ctx,
+    p: &Provider,
+    restart: bool,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let Some(service) = &p.service else {
         return f();
     };
@@ -96,6 +102,7 @@ fn with_service_stopped<T>(ctx: &Ctx, p: &Provider, f: impl FnOnce() -> Result<T
     };
     let run = |command: &[String]| -> Result<()> {
         let program = util::find_in_path(&command[0], ctx.var("PATH"))
+            .or_else(|| service.fallbacks.iter().find(|p| p.is_file()).cloned())
             .ok_or_else(|| anyhow!("'{}' was not found on PATH", command[0]))?;
         ctx.apps.run(&program, &command[1..])
     };
@@ -117,6 +124,9 @@ fn with_service_stopped<T>(ctx: &Ctx, p: &Provider, f: impl FnOnce() -> Result<T
         std::thread::sleep(Duration::from_millis(100));
     }
     let result = f();
+    if !restart {
+        return result;
+    }
     match run(&service.start) {
         Ok(()) => result,
         Err(err) if result.is_ok() => Err(err.context(format!(

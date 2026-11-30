@@ -52,6 +52,9 @@ pub struct ServiceInfo {
     pub registration: PathBuf,
     pub stop: Vec<String>,
     pub start: Vec<String>,
+    /// Other places the command's program may be, for a machine that has
+    /// only an app bundling its own copy of the CLI.
+    pub fallbacks: Vec<PathBuf>,
 }
 
 impl ServiceInfo {
@@ -844,6 +847,21 @@ const OPENCODE_IDENTITY_SQL: &str = "SELECT coalesce(
     (SELECT email FROM control_account WHERE active = 1 LIMIT 1),
     (SELECT integration_id || ' · ' || label FROM credential ORDER BY active DESC, time_created LIMIT 1))";
 
+/// The CLIs the OpenCode desktop app keeps for itself, newest first.
+fn opencode_app_clis(ctx: &Ctx) -> Vec<PathBuf> {
+    let dir = ctx.home.join("Library/Application Support/ai.opencode.desktop/cli");
+    let mut found: Vec<PathBuf> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("opencode-cli"))
+        .filter(|path| path.is_file())
+        .collect();
+    found.sort();
+    found.reverse();
+    found
+}
+
 /// OpenCode. 2.x keeps its logins in tables of `opencode.db` beside
 /// sessions and projects, and runs a background server that holds them;
 /// 1.x kept them in `auth.json`. Only the login tables are swapped.
@@ -857,7 +875,16 @@ fn opencode(ctx: &Ctx) -> Provider {
         binary: Some("opencode".into()),
         login: command(&["opencode", "auth", "login"]),
         install: Some("npm install -g opencode-ai".into()),
-        app: None,
+        // The desktop app runs the same background service on the same
+        // database, so it shares this login; it is closed while swapping.
+        app: Some(AppInfo {
+            bundle_id: "ai.opencode.desktop".into(),
+            name: "OpenCode".into(),
+            paths: vec![
+                PathBuf::from("/Applications/OpenCode.app"),
+                ctx.home.join("Applications").join("OpenCode.app"),
+            ],
+        }),
         artifacts: vec![
             Artifact::sqlite_rows(
                 "db-login",
@@ -880,6 +907,7 @@ fn opencode(ctx: &Ctx) -> Provider {
             registration: state.join("opencode").join("service.json"),
             stop: vec!["opencode".into(), "service".into(), "stop".into()],
             start: vec!["opencode".into(), "service".into(), "start".into()],
+            fallbacks: opencode_app_clis(ctx),
         }),
         builtin: true,
     }

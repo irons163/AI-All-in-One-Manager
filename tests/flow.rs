@@ -1677,3 +1677,61 @@ fn opencode_usage_skips_an_expired_login() {
     let reports = usage::accounts(&ctx, &oc).unwrap().unwrap();
     assert_eq!(reports[0].usage, AccountUsage::Expired);
 }
+
+const OPENCODE_APP: &str = "ai.opencode.desktop";
+
+#[test]
+fn opencode_switch_closes_and_reopens_the_desktop_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    opencode_service(home, &mut ctx, true, false);
+    let oc = get(&ctx, "opencode");
+    assert!(!oc.login_in_app(), "OpenCode still logs in with its CLI");
+    let far = (aiom::util::now_secs() + 86_400) * 1000;
+    opencode_login(home, "alice", "tok-a", far);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+    opencode_login(home, "bob", "tok-b", far);
+    ops::save(&ctx, &oc, "bob", false, None).unwrap();
+
+    // The app is open and runs the background service.
+    let apps = FakeApps::default();
+    apps.running.set(true);
+    apps.pids.borrow_mut().push(4242);
+    ctx.apps = Box::new(apps);
+
+    let report = ops::switch(&ctx, &oc, "alice", false).unwrap();
+    assert_eq!(
+        ctx.apps.log(),
+        [format!("quit {OPENCODE_APP}"), "run opencode service stop".into(), format!("launch {OPENCODE_APP}")],
+        "the reopened app starts its own service"
+    );
+    assert_eq!(report.restarted_app.as_deref(), Some("OpenCode"));
+    assert_eq!(opencode_live_token(home), "tok-a");
+}
+
+#[test]
+fn opencode_without_its_cli_stops_the_service_with_the_apps_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    opencode_setup(home, &mut ctx);
+    ctx.set_var("PATH", "/nonexistent");
+    let cli = home.join("Library/Application Support/ai.opencode.desktop/cli/2.4.3-arm64");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("opencode-cli"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(cli.join("opencode-cli"), fs::Permissions::from_mode(0o755)).unwrap();
+    opencode_service(home, &mut ctx, true, false);
+    let oc = get(&ctx, "opencode");
+    let far = (aiom::util::now_secs() + 86_400) * 1000;
+    opencode_login(home, "alice", "tok-a", far);
+    ops::save(&ctx, &oc, "alice", false, None).unwrap();
+    opencode_login(home, "bob", "tok-b", far);
+    ops::save(&ctx, &oc, "bob", false, None).unwrap();
+
+    ops::switch(&ctx, &oc, "alice", false).unwrap();
+    assert_eq!(ctx.apps.log(), ["run opencode-cli service stop", "run opencode-cli service start"]);
+    assert_eq!(opencode_live_token(home), "tok-a");
+}
