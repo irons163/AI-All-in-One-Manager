@@ -199,12 +199,16 @@ fn snap_get(ctx: &Ctx, loc: &Loc, art: &Artifact) -> Result<Option<Vec<u8>>> {
 }
 
 /// Store `live` at `loc`. Returns the ids of the artifacts that were present.
-fn write_snapshot(ctx: &Ctx, p: &Provider, loc: &Loc, live: &Live) -> Result<Vec<String>> {
+/// Save `live` as a snapshot. For an account (`identity` given), artifacts
+/// that name another account (`Artifact::belongs_to`) are left out;
+/// backups (`None`) keep everything, to be put back as they were.
+fn write_snapshot(ctx: &Ctx, p: &Provider, loc: &Loc, live: &Live, identity: Option<&str>) -> Result<Vec<String>> {
     ensure_private_dir(&ctx.data_dir)?;
     ensure_private_dir(&loc.dir)?;
     let mut present = Vec::new();
     for (art, data) in p.artifacts.iter().zip(live) {
-        snap_put(ctx, loc, art, data.as_deref())?;
+        let data = data.as_ref().filter(|d| identity.is_none() || art.belongs(d, identity));
+        snap_put(ctx, loc, art, data.map(Vec::as_slice))?;
         if data.is_some() {
             present.push(art.id.clone());
         }
@@ -232,6 +236,9 @@ fn apply(ctx: &Ctx, p: &Provider, loc: &Loc, present: &[String]) -> Result<()> {
         staged.push(data);
     }
     for (art, data) in p.artifacts.iter().zip(&staged) {
+        if data.is_none() && art.keep_when_absent {
+            continue;
+        }
         art.write_live(ctx, data.as_deref())
             .with_context(|| format!("updating {}", art.describe()))?;
     }
@@ -282,7 +289,7 @@ fn backup(ctx: &Ctx, p: &Provider, live: &Live) -> Result<Backup> {
         dir_name = format!("{base}-{attempt:02}");
     }
     let loc = backup_loc(ctx, p, &dir_name);
-    let present = write_snapshot(ctx, p, &loc, live)?;
+    let present = write_snapshot(ctx, p, &loc, live, None)?;
     let meta = BackupMeta {
         created_at: now,
         identity: p.live_identity(ctx),
@@ -360,7 +367,8 @@ fn sync_back(
         ));
         return Ok(false);
     }
-    meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, name), live)?;
+    let id = live_id.as_deref().or(meta.identity.as_deref());
+    meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, name), live, id)?;
     meta.updated_at = now_secs();
     if live_id.is_some() {
         meta.identity = live_id;
@@ -403,7 +411,8 @@ pub fn save(
                 .join("; ")
         );
     }
-    let artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, name), &live)?;
+    let identity = p.live_identity(ctx);
+    let artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, name), &live, identity.as_deref())?;
     let now = now_secs();
     let meta = Meta {
         name: name.to_string(),
@@ -520,7 +529,7 @@ pub fn adopt(ctx: &Ctx, p: &Provider) -> Result<Option<Adopted>> {
     }
 
     if let Some(mut meta) = existing {
-        meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, &meta.name), &live)?;
+        meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, &meta.name), &live, live_id.as_deref())?;
         meta.updated_at = now_secs();
         if let Some(label) = p.live_label(ctx) {
             meta.label = Some(label);
@@ -684,7 +693,7 @@ pub fn sync(ctx: &Ctx, p: &Provider, force: bool) -> Result<Meta> {
             p.id
         );
     }
-    meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, &name), &live)?;
+    meta.artifacts = write_snapshot(ctx, p, &store::profile_loc(ctx, &p.id, &name), &live, live_id.as_deref())?;
     meta.updated_at = now_secs();
     if live_id.is_some() {
         meta.identity = live_id;
@@ -789,6 +798,30 @@ pub fn reidentify(ctx: &Ctx, p: &Provider, name: &str) -> Result<bool> {
     meta.identity = Some(identity);
     store::save_meta(ctx, &meta)?;
     Ok(true)
+}
+
+/// Remove from a saved account what its snapshot says belongs to another
+/// account (`Artifact::belongs_to`), so restoring it does not write that
+/// back. Returns whether anything was removed.
+pub fn drop_foreign(ctx: &Ctx, p: &Provider, name: &str) -> Result<bool> {
+    let Some(mut meta) = store::load_meta(ctx, &p.id, name)? else {
+        return Ok(false);
+    };
+    let loc = store::profile_loc(ctx, &p.id, name);
+    let mut dropped = false;
+    let saved = meta.artifacts.clone();
+    for art in p.artifacts.iter().filter(|a| !a.belongs_to.is_empty() && saved.contains(&a.id)) {
+        let Some(data) = snap_get(ctx, &loc, art)? else { continue };
+        if !art.belongs(&data, meta.identity.as_deref()) {
+            snap_put(ctx, &loc, art, None)?;
+            meta.artifacts.retain(|id| id != &art.id);
+            dropped = true;
+        }
+    }
+    if dropped {
+        store::save_meta(ctx, &meta)?;
+    }
+    Ok(dropped)
 }
 
 /// Delete a saved account. The live login is not touched.

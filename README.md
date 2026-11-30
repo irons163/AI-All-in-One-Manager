@@ -159,7 +159,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | Provider | 管理的內容 | 路徑可由環境變數改變 |
 | --- | --- | --- |
 | `claude-desktop` | Claude 桌面 App 的登入（見上方「Claude 桌面 App」），切換時會關閉並重新開啟 Claude | — |
-| `claude` | macOS：Keychain 的 `Claude Code-credentials`；其他系統：`~/.claude/.credentials.json`。另外加上 `~/.claude.json` 裡的 `oauthAccount` 欄位（檔案其他內容不動）。帳號以登入資料本身記錄的 `accountUuid` 辨識（`.claude.json` 可能落後於新的登入，只有帳號 ID 相符時才採用它的信箱） | `CLAUDE_CONFIG_DIR` |
+| `claude` | macOS：Keychain 的 `Claude Code-credentials`；其他系統：`~/.claude/.credentials.json`。另外加上 `~/.claude.json` 裡的 `oauthAccount` 欄位（檔案其他內容不動）。帳號以登入資料本身記錄的 `accountUuid` 辨識（`.claude.json` 可能落後於新的登入，只有帳號 ID 相符時才採用它的信箱）。`oauthAccount` 這個欄位也會被 Claude Desktop 內建的 Claude Code 改寫成 Desktop 的帳號，所以 AIOM 只在它與該登入是同一帳號時才一起存檔；切換到沒存它的帳號時，保留檔案裡原本的內容 | `CLAUDE_CONFIG_DIR` |
 | `codex` | `~/.codex/auth.json`（Codex App 也用這份，見上方「Codex App」），Codex App 執行中時切換會關閉並重新開啟它 | `CODEX_HOME` |
 | `antigravity` | Antigravity 桌面 App 的登入（見上方「Antigravity」），切換時會關閉並重新開啟 Antigravity | — |
 | `gemini` | `~/.gemini/oauth_creds.json`、`google_accounts.json`、`.env`、`settings.json` 裡的認證方式欄位；macOS 另含 Keychain 的 `gemini-cli-oauth` | `GEMINI_CLI_HOME` |

@@ -502,12 +502,15 @@ fn claude(ctx: &Ctx) -> Provider {
         config_dir.join(".credentials.json"),
         true,
     ));
-    artifacts.push(Artifact::json_keys(
-        "claude.json-account",
-        state_file.clone(),
-        &["oauthAccount"],
-        false,
-    ));
+    // `oauthAccount` is shared with the Claude Code built into Claude
+    // Desktop, which writes Desktop's own account there. Saved only while
+    // it is about this login's account, and left alone when an account
+    // saved without it is restored.
+    artifacts.push(
+        Artifact::json_keys("claude.json-account", state_file.clone(), &["oauthAccount"], false)
+            .belonging_to(&["oauthAccount.accountUuid", "oauthAccount.emailAddress"])
+            .kept_when_absent(),
+    );
     // The account is the one the credentials themselves name (current
     // Claude Code records `accountUuid` beside the tokens). `.claude.json`
     // can lag behind a new sign-in, so its email is only a fallback for

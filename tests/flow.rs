@@ -2144,3 +2144,64 @@ fn claude_code_accounts_recorded_wrongly_are_corrected_from_their_snapshot() {
     assert_eq!(meta.identity.as_deref(), Some("uuid-c"));
     assert_eq!(meta.label.as_deref(), Some("c@x.io"));
 }
+
+#[test]
+fn claude_code_keeps_oauth_account_only_when_it_is_about_that_login() {
+    let (dir, ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    let state = || read(&home.join(".claude.json"));
+
+    // a: credentials and oauthAccount agree.
+    claude_creds(home, "uuid-a", "at-a");
+    claude_state(home, "uuid-a", "a@x.io");
+    ops::save(&ctx, &claude, "a", false, None).unwrap();
+    let a = store::load_meta(&ctx, "claude", "a").unwrap().unwrap();
+    assert!(a.artifacts.contains(&"claude.json-account".to_string()));
+
+    // b: the credentials are b's, but oauthAccount still names a (another
+    // Claude Code wrote it): b is saved without it.
+    claude_creds(home, "uuid-b", "at-b");
+    let b = ops::save(&ctx, &claude, "b", false, None).unwrap();
+    assert!(!b.artifacts.contains(&"claude.json-account".to_string()));
+    assert!(!home.join(".aiom/profiles/claude/b/claude.json-account").exists());
+
+    // Desktop's Claude Code writes its own account meanwhile.
+    claude_state(home, "uuid-d", "d@x.io");
+    ops::switch(&ctx, &claude, "a", false).unwrap();
+    assert_eq!(state()["oauthAccount"]["accountUuid"], "uuid-a", "a's own oauthAccount comes back");
+    assert_eq!(state()["numStartups"], 3, "the rest of .claude.json is left alone");
+
+    claude_state(home, "uuid-d", "d@x.io");
+    ops::switch(&ctx, &claude, "b", false).unwrap();
+    assert_eq!(read(&home.join(".claude/.credentials.json"))["claudeAiOauth"]["accessToken"], "at-b");
+    assert_eq!(state()["oauthAccount"]["accountUuid"], "uuid-d", "b has none of its own: left as it was");
+
+    // Backups keep everything, to be put back exactly.
+    let backups = fs::read_dir(home.join(".aiom/backups/claude")).unwrap().count();
+    assert!(backups >= 2);
+    let any_with_state = fs::read_dir(home.join(".aiom/backups/claude"))
+        .unwrap()
+        .any(|e| e.unwrap().path().join("claude.json-account").exists());
+    assert!(any_with_state);
+}
+
+#[test]
+fn claude_code_snapshots_holding_another_accounts_oauth_account_are_cleaned() {
+    let (dir, ctx) = setup(false);
+    let home = dir.path();
+    let claude = get(&ctx, "claude");
+    claude_creds(home, "uuid-b", "at-b");
+    claude_state(home, "uuid-b", "b@x.io");
+    ops::save(&ctx, &claude, "b", false, None).unwrap();
+    // As an older aiom saved it: another account's oauthAccount.
+    write(
+        &home.join(".aiom/profiles/claude/b/claude.json-account"),
+        &json!({"oauthAccount": {"accountUuid": "uuid-a", "emailAddress": "a@x.io"}}),
+    );
+    assert!(ops::drop_foreign(&ctx, &claude, "b").unwrap());
+    let meta = store::load_meta(&ctx, "claude", "b").unwrap().unwrap();
+    assert!(!meta.artifacts.contains(&"claude.json-account".to_string()));
+    assert!(!home.join(".aiom/profiles/claude/b/claude.json-account").exists());
+    assert!(!ops::drop_foreign(&ctx, &claude, "b").unwrap(), "nothing more to drop");
+}

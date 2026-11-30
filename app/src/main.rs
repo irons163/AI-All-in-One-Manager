@@ -293,6 +293,7 @@ fn backfill_labels(ctx: &Ctx, providers: &[Provider]) -> Vec<String> {
                     p.name, meta.name
                 ));
             }
+            let _ = ops::drop_foreign(ctx, p, &meta.name);
         }
     }
     for p in providers.iter().filter(|p| !p.label.is_empty()) {

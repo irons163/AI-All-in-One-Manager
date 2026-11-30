@@ -611,6 +611,15 @@ pub fn run(cli: Cli, ctx: &Ctx) -> Result<()> {
                             meta.name
                         );
                     }
+                    if ops::drop_foreign(ctx, p, &meta.name)? {
+                        any = true;
+                        println!(
+                            "{} {}: removed what account '{}' had saved about another account",
+                            paint.yellow("fixed:"),
+                            p.name,
+                            meta.name
+                        );
+                    }
                 }
                 for meta in store::list(ctx, &p.id)?.iter().filter(|m| m.label.is_none()) {
                     if let Some(label) = ops::backfill_label(ctx, p, &meta.name)? {

@@ -36,6 +36,14 @@ pub struct Artifact {
     pub kind: Kind,
     /// A provider counts as logged in when any primary artifact is present.
     pub primary: bool,
+    /// Dotted keys of this artifact's (JSON) content naming the account it
+    /// describes. When set, it is saved with an account only if one of
+    /// them is that account's identity: a file another program keeps up
+    /// to date for a different account is not mistaken for this one's.
+    pub belongs_to: Vec<String>,
+    /// When restoring an account saved without this artifact, leave the
+    /// live copy as it is rather than removing it.
+    pub keep_when_absent: bool,
 }
 
 impl Artifact {
@@ -44,6 +52,8 @@ impl Artifact {
             id: id.to_string(),
             kind: Kind::File { path },
             primary,
+            belongs_to: Vec::new(),
+            keep_when_absent: false,
         }
     }
 
@@ -55,6 +65,8 @@ impl Artifact {
                 keys: keys.iter().map(|k| k.to_string()).collect(),
             },
             primary,
+            belongs_to: Vec::new(),
+            keep_when_absent: false,
         }
     }
 
@@ -63,6 +75,8 @@ impl Artifact {
             id: id.to_string(),
             kind: Kind::Dir { path },
             primary,
+            belongs_to: Vec::new(),
+            keep_when_absent: false,
         }
     }
 
@@ -74,6 +88,8 @@ impl Artifact {
                 tables: tables.iter().map(|t| t.to_string()).collect(),
             },
             primary,
+            belongs_to: Vec::new(),
+            keep_when_absent: false,
         }
     }
 
@@ -85,7 +101,38 @@ impl Artifact {
                 account: account.to_string(),
             },
             primary,
+            belongs_to: Vec::new(),
+            keep_when_absent: false,
         }
+    }
+
+    /// Save this artifact with an account only when one of `keys` of its
+    /// content is the account's identity; see `belongs_to`.
+    pub fn belonging_to(mut self, keys: &[&str]) -> Self {
+        self.belongs_to = keys.iter().map(|k| k.to_string()).collect();
+        self
+    }
+
+    /// Keep the live copy when an account without it is restored.
+    pub fn kept_when_absent(mut self) -> Self {
+        self.keep_when_absent = true;
+        self
+    }
+
+    /// Whether `data` (this artifact's saved content) is about the account
+    /// `identity`. Always true without `belongs_to`, or without an identity.
+    pub fn belongs(&self, data: &[u8], identity: Option<&str>) -> bool {
+        let (false, Some(identity)) = (self.belongs_to.is_empty(), identity) else {
+            return true;
+        };
+        let Ok(root) = serde_json::from_slice::<Value>(data) else {
+            return false;
+        };
+        self.belongs_to.iter().any(|key| {
+            json_get(&root, key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(identity))
+        })
     }
 
     pub fn describe(&self) -> String {
