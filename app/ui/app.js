@@ -244,6 +244,9 @@ function ensureUsage(p, { force = false } = {}) {
     .finally(() => { if (current()?.id === p.id) drawMain(); });
 }
 
+// Cached usage older than this is marked as possibly out of date.
+const STALE_CACHE_SECS = 3600;
+
 // Chinese for the reasons the backend gives when usage cannot be shown.
 const REASONS = {
   'only the account signed in to Antigravity right now can be checked; switch to it to see its usage':
@@ -314,9 +317,15 @@ function drawUsage(p, a) {
     const kind = v.usable_now ? 'ok' : (soon ? 'warn' : '');
     vouchers = `<span class="chip ${kind}" title="${esc(how + (list ? `\n${list}` : ''))}">重置券 ${v.available} 張${first}${usable}</span>`;
   }
-  const cached = u.as_of
-    ? `<span class="chip" title="${esc(p.name)} 自己快取的數字，不是剛向服務查詢的">快取於 ${esc(when(u.as_of))}</span>`
-    : '';
+  // Figures an app cached earlier; past an hour they may be out of date.
+  let cached = '';
+  if (u.as_of) {
+    const stale = Date.now() / 1000 - u.as_of > STALE_CACHE_SECS;
+    const how = `這是 ${p.name} 自己快取的數字，不是剛查到的。在 ${p.name} 打開用量頁面，它會重新查詢並更新快取。`;
+    cached = stale
+      ? `<span class="chip warn" title="${esc(how)}">快取於 ${esc(when(u.as_of))}，可能已過時</span>`
+      : `<span class="chip" title="${esc(how)}">快取於 ${esc(when(u.as_of))}</span>`;
+  }
   const chips = plan || out || vouchers || cached ? `<div class="chips">${plan}${out}${vouchers}${cached}</div>` : '';
   const none = p.id === 'grok'
     ? 'Grok 只回報按量付費的用量，不提供 SuperGrok 方案額度；目前沒有設定按量付費上限。'

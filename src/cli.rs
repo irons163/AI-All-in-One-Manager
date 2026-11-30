@@ -363,7 +363,14 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
                             a if a < 86_400 => format!("{}h", a / 3600),
                             a => format!("{}d", a / 86_400),
                         };
-                        text.push_str(&format!(" (cached {ago} ago)"));
+                        if now.saturating_sub(at) > 3600 {
+                            text.push_str(&format!(
+                                " (cached {ago} ago, may be out of date; open the usage page in {} to refresh it)",
+                                p.name
+                            ));
+                        } else {
+                            text.push_str(&format!(" (cached {ago} ago)"));
+                        }
                     }
                     row.push((text, colour));
                     row.push(match &usage.reset_vouchers {

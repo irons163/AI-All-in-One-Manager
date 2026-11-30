@@ -218,7 +218,7 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 
 **Grok CLI**：顯示 Grok `/usage` 的資料，向 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` 查詢。Grok 只回報每週計費週期與按量付費的用量，**不提供 SuperGrok 方案本身用了多少**；有設按量付費上限時顯示已用幾 %，沒設則顯示沒有額度限制。同樣只在登入還沒過期時查（Grok 的登入約 7 天）。
 
-**Grok Bot**：每週額度已用百分比、何時重置與方案。這是 Grok Bot **自己快取**在磁碟上的數字（每個帳號各一份），AIOM 直接讀取，完全不連網、不使用 token；畫面會標出快取時間。沒在 Grok Bot 裡用過的帳號還沒有快取，會顯示說明。
+**Grok Bot**：每週額度已用百分比、何時重置與方案。這是 Grok Bot **自己快取**在磁碟上的數字（每個帳號各一份），AIOM 直接讀取，完全不連網、不使用 token；畫面會標出快取時間，超過 1 小時會標成「可能已過時」，在 Grok Bot 打開用量頁面就會更新。（無法即時查詢：Grok Bot 的用量介面需要它自己的用戶端驗證，AIOM 不冒充它。）沒在 Grok Bot 裡用過的帳號還沒有快取，會顯示說明。
 
 **OpenCode**：登入 OpenCode Console 的帳號會顯示 **OpenCode Go** 訂閱的滾動、每週、每月額度，以及工作區 **Console 預算**的已花金額與上限（向 `https://opencode.ai/zen/go/v1/usage` 與 `…/console/api/policies/current-budgets` 查詢）。沒有 Go 訂閱也沒設預算時會直接說明。只連接其他服務（例如 Anthropic、OpenAI 的 API key）的 OpenCode 帳號沒有額度可查。同樣只在登入還沒過期時查。
 
