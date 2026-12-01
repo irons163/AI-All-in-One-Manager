@@ -23,50 +23,62 @@ pub trait AppRunner {
     }
 }
 
-/// macOS: AppleScript for "is it running" and "quit", `open` to start.
+/// macOS: `lsappinfo` for "is it running", AppleScript to quit, `open` to
+/// start.
 pub struct MacApps;
-
-fn osascript(lines: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("osascript");
-    for line in lines {
-        cmd.arg("-e").arg(line);
-    }
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .context("running osascript")?;
-    if !out.status.success() {
-        bail!(
-            "osascript failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
 
 fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Whether `lsappinfo info -only pid` output names a process. It prints
+/// `"pid"=123` for a running app and nothing for one that is not.
+fn lsappinfo_has_pid(output: &str) -> bool {
+    output
+        .trim()
+        .strip_prefix("\"pid\"=")
+        .is_some_and(|pid| pid.trim().parse::<u32>().is_ok_and(|pid| pid > 0))
+}
+
 impl AppRunner for MacApps {
     fn is_running(&self, bundle_id: &str) -> Result<bool> {
-        // `is running` never launches the app, unlike most other commands.
-        let answer = osascript(&[&format!(
-            "application id {} is running",
-            applescript_string(bundle_id)
-        )])?;
-        Ok(answer == "true")
+        // Not osascript: on some Macs it prints its answer and then never
+        // finishes exiting, which left the app waiting forever on launch.
+        let out = Command::new("lsappinfo")
+            .args(["info", "-only", "pid", "-app", bundle_id])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .context("running lsappinfo")?;
+        if !out.status.success() {
+            bail!("lsappinfo could not tell whether {bundle_id} is running");
+        }
+        Ok(lsappinfo_has_pid(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn quit(&self, bundle_id: &str) -> Result<()> {
-        // Do not wait for the reply: the app may first ask the user to
-        // confirm, and that must not block aiom.
-        osascript(&[
-            "ignoring application responses",
-            &format!("tell application id {} to quit", applescript_string(bundle_id)),
-            "end ignoring",
-        ])
-        .map(|_| ())
+        // Do not wait for osascript at all: the app may first ask the user
+        // to confirm, and osascript itself can hang on exit. Callers wait for
+        // `is_running` to turn false instead.
+        let mut child = Command::new("osascript")
+            .args([
+                "-e",
+                "ignoring application responses",
+                "-e",
+                &format!("tell application id {} to quit", applescript_string(bundle_id)),
+                "-e",
+                "end ignoring",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("running osascript")?;
+        // Reap it whenever it does exit, without holding anyone up.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     fn launch(&self, bundle_id: &str) -> Result<()> {
@@ -183,5 +195,19 @@ impl AppRunner for FakeApps {
     }
     fn log(&self) -> Vec<String> {
         self.events.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lsappinfo_has_pid;
+
+    #[test]
+    fn reads_lsappinfo_pid_output() {
+        assert!(lsappinfo_has_pid("\"pid\"=746\n"));
+        assert!(!lsappinfo_has_pid(""));
+        assert!(!lsappinfo_has_pid("\n"));
+        assert!(!lsappinfo_has_pid("\"pid\"=0"));
+        assert!(!lsappinfo_has_pid("\"pid\"=[ NULL ]"));
     }
 }
