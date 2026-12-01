@@ -890,8 +890,11 @@ pub fn login(ctx: &Ctx, p: &Provider, name: &str, force: bool) -> Result<(Meta, 
 
     // A desktop app sharing this login (the Codex app) would keep using the
     // old one from memory, so it stays closed until the login is done.
+    // Signing in again to a saved account must end up in that account: a
+    // browser still signed in to another one would otherwise overwrite it.
+    let expected = store::load_meta(ctx, &p.id, name)?.and_then(|m| m.identity);
     let (result, _) = with_app_closed(ctx, p, Relaunch::IfWasRunning, || {
-        login_closed(ctx, p, name, &program, &cmd[1..])
+        login_closed(ctx, p, name, expected.as_deref(), &program, &cmd[1..])
     })?;
     Ok(result)
 }
@@ -901,6 +904,7 @@ fn login_closed(
     ctx: &Ctx,
     p: &Provider,
     name: &str,
+    expected: Option<&str>,
     program: &Path,
     args: &[String],
 ) -> Result<(Meta, Vec<String>)> {
@@ -943,6 +947,21 @@ fn login_closed(
                 ""
             }
         );
+    }
+    let signed_in = p.live_identity(ctx);
+    if let (Some(expected), Some(got)) = (expected, signed_in.as_deref()) {
+        if !expected.eq_ignore_ascii_case(got) {
+            match &previous {
+                Some(prev) => apply(ctx, p, &prev.loc, &prev.present)?,
+                None => apply(ctx, p, &empty, &[])?,
+            }
+            bail!(
+                "signed in as {got}, but {} account '{name}' is {expected}; nothing was saved{}. \
+                 Sign out of {got} in the browser (or use a private window) and try again",
+                p.name,
+                if previous.is_some() { " and the previous login was restored" } else { "" }
+            );
+        }
     }
     let meta = save(ctx, p, name, true, None)?;
     Ok((meta, warnings))

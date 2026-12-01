@@ -723,6 +723,57 @@ fn codex_login_keeps_the_app_closed_until_it_is_done() {
     assert_eq!(store::active(&ctx, "codex").unwrap().as_deref(), Some("new"));
 }
 
+#[cfg(unix)]
+#[test]
+fn signing_in_again_to_another_account_saves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = desktop_ctx(home, false, false);
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    // The browser is still signed in to "other": that is who comes back.
+    let script = bin.join("codex");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' '{{\"email\":\"other@x.io\",\"tokens\":{{\"access_token\":\"x1\"}}}}' > '{}'\n",
+            codex_auth(home).display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    ctx.set_var("PATH", &bin.display().to_string());
+    let codex = get(&ctx, "codex");
+    codex_login(home, "mine@x.io", "m1");
+    ops::save(&ctx, &codex, "mine", false, None).unwrap();
+    codex_login(home, "live@x.io", "l1");
+    ops::save(&ctx, &codex, "live", false, None).unwrap();
+    let saved = fs::read(home.join(".aiom/profiles/codex/mine/auth.json")).unwrap();
+
+    let err = ops::login(&ctx, &codex, "mine", true).unwrap_err().to_string();
+    assert!(err.contains("signed in as other@x.io"), "{err}");
+    assert!(err.contains("mine@x.io"), "{err}");
+    assert_eq!(fs::read(home.join(".aiom/profiles/codex/mine/auth.json")).unwrap(), saved, "not overwritten");
+    let mine = store::load_meta(&ctx, "codex", "mine").unwrap().unwrap();
+    assert_eq!(mine.identity.as_deref(), Some("mine@x.io"));
+    assert_eq!(read(&codex_auth(home))["email"], "live@x.io", "the previous login is back");
+    assert_eq!(store::active(&ctx, "codex").unwrap().as_deref(), Some("live"));
+
+    // Signing in to the right account replaces the saved login as before.
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' '{{\"email\":\"MINE@x.io\",\"tokens\":{{\"access_token\":\"m2\"}}}}' > '{}'\n",
+            codex_auth(home).display()
+        ),
+    )
+    .unwrap();
+    let (meta, _) = ops::login(&ctx, &codex, "mine", true).unwrap();
+    assert_eq!(meta.name, "mine");
+    assert_eq!(read(&home.join(".aiom/profiles/codex/mine/auth.json"))["tokens"]["access_token"], "m2");
+}
+
 // ---- usage limits ------------------------------------------------------------
 
 /// A one-shot HTTP server standing in for the usage service: answers
