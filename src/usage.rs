@@ -127,32 +127,13 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
         .iter()
         .map(|meta| prepare(ctx, p, api, meta, active.as_deref(), &mut key))
         .collect();
-    let codex_url = ctx.var("AIOM_CODEX_USAGE_URL").unwrap_or(CODEX_USAGE_URL).to_string();
-    let claude_url = ctx.var("AIOM_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_USAGE_URL).to_string();
-    let code_assist_url = ctx.var("AIOM_CODE_ASSIST_URL").unwrap_or(CODE_ASSIST_URL).to_string();
-    let grok_url = ctx.var("AIOM_GROK_BILLING_URL").unwrap_or(GROK_BILLING_URL).to_string();
-    // Tests point both OpenCode requests at a local server.
-    let opencode_url = ctx.var("AIOM_OPENCODE_URL").map(str::to_string);
-    let results: Vec<AccountUsage> = std::thread::scope(|scope| {
+    let urls = Endpoints::new(ctx);
+    let mut results: Vec<AccountUsage> = std::thread::scope(|scope| {
         let handles: Vec<_> = queries
             .into_iter()
             .map(|query| {
-                let (codex_url, claude_url) = (codex_url.clone(), claude_url.clone());
-                let (code_assist_url, grok_url) = (code_assist_url.clone(), grok_url.clone());
-                let opencode_url = opencode_url.clone();
-                scope.spawn(move || match query {
-                    Query::Done(result) => result,
-                    Query::Codex { token, account_id } => {
-                        codex(&codex_url, &token, account_id.as_deref())
-                    }
-                    Query::Claude { token, plan } => claude(&claude_url, &token, plan),
-                    Query::CodeAssist { token } => code_assist(&code_assist_url, &token),
-                    Query::Grok { token } => grok(&grok_url, &token),
-                    Query::AntigravityLocal { daemon_dir, email } => antigravity_local(&daemon_dir, &email),
-                    Query::OpenCode { token, org, console } => {
-                        opencode(opencode_url.as_deref(), &token, &org, &console)
-                    }
-                })
+                let urls = &urls;
+                scope.spawn(move || urls.run(query))
             })
             .collect();
         handles
@@ -164,6 +145,16 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
             })
             .collect()
     });
+    // A saved login whose token has not run out can still be refused (the
+    // service revoked it, or the clock disagrees). Refresh it once, as for
+    // an expired one; only if that is refused too is a new sign-in needed.
+    for (meta, result) in metas.iter().zip(results.iter_mut()) {
+        if matches!(result, AccountUsage::Expired) && !ops::is_live_account(ctx, p, meta, active.as_deref()) {
+            if let Some(query) = refresh_refused(ctx, p, api, meta, active.as_deref()) {
+                *result = urls.run(query);
+            }
+        }
+    }
     Ok(Some(
         metas
             .into_iter()
@@ -175,6 +166,62 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
             })
             .collect(),
     ))
+}
+
+/// Where each service is asked; tests point them at a local server.
+struct Endpoints {
+    codex: String,
+    claude: String,
+    code_assist: String,
+    grok: String,
+    opencode: Option<String>,
+}
+
+impl Endpoints {
+    fn new(ctx: &Ctx) -> Self {
+        Endpoints {
+            codex: ctx.var("AIOM_CODEX_USAGE_URL").unwrap_or(CODEX_USAGE_URL).to_string(),
+            claude: ctx.var("AIOM_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_USAGE_URL).to_string(),
+            code_assist: ctx.var("AIOM_CODE_ASSIST_URL").unwrap_or(CODE_ASSIST_URL).to_string(),
+            grok: ctx.var("AIOM_GROK_BILLING_URL").unwrap_or(GROK_BILLING_URL).to_string(),
+            opencode: ctx.var("AIOM_OPENCODE_URL").map(str::to_string),
+        }
+    }
+
+    fn run(&self, query: Query) -> AccountUsage {
+        match query {
+            Query::Done(result) => result,
+            Query::Codex { token, account_id } => codex(&self.codex, &token, account_id.as_deref()),
+            Query::Claude { token, plan } => claude(&self.claude, &token, plan),
+            Query::CodeAssist { token } => code_assist(&self.code_assist, &token),
+            Query::Grok { token } => grok(&self.grok, &token),
+            Query::AntigravityLocal { daemon_dir, email } => antigravity_local(&daemon_dir, &email),
+            Query::OpenCode { token, org, console } => opencode(self.opencode.as_deref(), &token, &org, &console),
+        }
+    }
+}
+
+/// For a saved login the service refused although its token had not run
+/// out: refresh it now, for the services AIOM can refresh logins of.
+fn refresh_refused(ctx: &Ctx, p: &Provider, api: &UsageApi, meta: &Meta, active: Option<&str>) -> Option<Query> {
+    let load = |artifact: &str| ops::account_artifact(ctx, p, meta, active, artifact).ok().flatten();
+    let now = util::now_secs();
+    match api {
+        UsageApi::Codex { artifact } => {
+            let data = load(artifact)?;
+            let url = ctx.var("AIOM_CODEX_TOKEN_URL").unwrap_or(CODEX_TOKEN_URL);
+            Some(codex_refresh(ctx, p, meta, artifact, &data, url, now))
+        }
+        UsageApi::ClaudeCode { artifacts } => {
+            let (artifact, data) = artifacts
+                .iter()
+                .filter(|id| p.artifacts.iter().any(|a| &a.id == *id))
+                .find_map(|id| load(id).map(|data| (id, data)))?;
+            let url = ctx.var("AIOM_CLAUDE_TOKEN_URL").unwrap_or(CLAUDE_TOKEN_URL);
+            Some(claude_code_refresh(ctx, p, meta, artifact, &data, url, now))
+        }
+        _ => None,
+    }
 }
 
 fn no_login() -> Query {

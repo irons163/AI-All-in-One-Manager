@@ -1917,8 +1917,9 @@ fn fake_jwt(exp: u64) -> String {
     format!("{}.{}.sig", b64url(&json!({"alg": "none"})), b64url(&json!({"exp": exp, "email": "x@x.io"})))
 }
 
-/// Answers each request by path (the first route whose key the path ends
-/// with) and records "<path> <body>".
+/// Answers each request by path (the first route whose key the path
+/// contains, or a "bearer <token>" key matching its token) and records
+/// "<path> <body>".
 fn routes_server(requests: usize, routes: Vec<(&'static str, &'static str, Value)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1928,7 +1929,7 @@ fn routes_server(requests: usize, routes: Vec<(&'static str, &'static str, Value
         for stream in listener.incoming().take(requests) {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut path, mut len) = (String::new(), 0usize);
+            let (mut path, mut len, mut bearer) = (String::new(), 0usize, String::new());
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
@@ -1940,12 +1941,15 @@ fn routes_server(requests: usize, routes: Vec<(&'static str, &'static str, Value
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
                     len = v.trim().parse().unwrap_or(0);
                 }
+                if line.to_ascii_lowercase().starts_with("authorization: bearer ") {
+                    bearer = format!("bearer {}", line["authorization: bearer ".len()..].trim());
+                }
             }
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
             let (status, answer) = routes
                 .iter()
-                .find(|(key, _, _)| path.contains(key))
+                .find(|(key, _, _)| if key.starts_with("bearer ") { bearer == *key } else { path.contains(key) })
                 .map(|(_, status, json)| (*status, json.to_string()))
                 .unwrap_or(("404 Not Found", "{}".into()));
             write!(
@@ -2040,6 +2044,49 @@ fn codex_usage_asks_for_a_new_sign_in_when_refresh_is_refused() {
     assert_eq!(by("live"), AccountUsage::Expired);
     server.join().unwrap();
     assert_eq!(fs::read(home.join(".aiom/profiles/codex/old/auth.json")).unwrap(), before, "unchanged");
+}
+
+#[test]
+fn codex_usage_refreshes_a_saved_login_the_service_refused() {
+    use aiom::usage::{self, AccountUsage};
+    let (dir, mut ctx) = setup(false);
+    let home = dir.path();
+    let codex = get(&ctx, "codex");
+    let far = aiom::util::now_secs() + 3600;
+    // Not expired by its own clock, but revoked: the service answers 401.
+    let revoked: &'static str = Box::leak(fake_jwt(far).into_boxed_str());
+    codex_auth_with(home, "old@x.io", revoked, "rt-old");
+    ops::save(&ctx, &codex, "old", false, None).unwrap();
+    // The live login is refused too, but Codex refreshes that one itself.
+    let live_refused: &'static str = Box::leak(format!("{}x", fake_jwt(far)).into_boxed_str());
+    codex_auth_with(home, "live@x.io", live_refused, "rt-live");
+    ops::save(&ctx, &codex, "live", false, None).unwrap();
+
+    let fresh: &'static str = Box::leak(fake_jwt(far + 1).into_boxed_str());
+    let refused_key: &'static str = Box::leak(format!("bearer {revoked}").into_boxed_str());
+    let live_key: &'static str = Box::leak(format!("bearer {live_refused}").into_boxed_str());
+    let (url, server) = routes_server(
+        4,
+        vec![
+            (refused_key, "401 Unauthorized", json!({"error": "revoked"})),
+            (live_key, "401 Unauthorized", json!({"error": "revoked"})),
+            ("/oauth/token", "200 OK", json!({"access_token": fresh, "refresh_token": "rt-new"})),
+            ("/wham/usage", "200 OK", json!({"plan_type": "plus", "rate_limit": {"primary_window": {"used_percent": 12, "limit_window_seconds": 18000}}})),
+        ],
+    );
+    ctx.set_var("AIOM_CODEX_TOKEN_URL", &format!("{url}/oauth/token"));
+    ctx.set_var("AIOM_CODEX_USAGE_URL", &format!("{url}/backend-api/wham/usage"));
+
+    let reports = usage::accounts(&ctx, &codex).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let AccountUsage::Ok { usage } = by("old") else { panic!("{:?}", by("old")) };
+    assert_eq!(usage.windows[0].used_percent, 12.0);
+    assert_eq!(by("live"), AccountUsage::Expired);
+    let seen = server.join().unwrap();
+    assert_eq!(seen.iter().filter(|s| s.starts_with("/oauth/token")).count(), 1);
+    let saved = read(&home.join(".aiom/profiles/codex/old/auth.json"));
+    assert_eq!(saved["tokens"]["refresh_token"], "rt-new");
+    assert_eq!(read(&codex_auth(home))["tokens"]["refresh_token"], "rt-live");
 }
 
 // ---- Claude Code: refreshing expired saved logins ----------------------------
