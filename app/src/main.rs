@@ -154,6 +154,11 @@ struct ProviderView {
     app_installed: bool,
     /// Whether that app is running now.
     app_running: bool,
+    /// Command of the CLI that uses the app's login (Antigravity's agy).
+    shared_cli: Option<String>,
+    shared_cli_installed: bool,
+    /// Whether the user has that CLI open now.
+    shared_cli_running: bool,
     /// Whether the usage limits of its accounts can be looked up.
     usage: bool,
 }
@@ -215,6 +220,9 @@ fn provider_view(ctx: &Ctx, p: &Provider) -> Result<ProviderView> {
         app_login: p.login_in_app(),
         app_installed: p.app_installed(),
         usage: p.usage.is_some(),
+        shared_cli: p.shared_cli.clone(),
+        shared_cli_installed: p.shared_cli_path(ctx).is_some(),
+        shared_cli_running: p.shared_cli_running(ctx),
         app_running: p
             .app
             .as_ref()
@@ -249,10 +257,13 @@ fn switch_outcome(ctx: &Ctx, p: &Provider, report: ops::SwitchReport) -> Outcome
         }
         text
     };
-    Outcome {
-        message,
-        warnings: report.warnings.iter().map(|w| ctx.tilde(w)).collect(),
+    let mut warnings: Vec<String> = report.warnings.iter().map(|w| ctx.tilde(w)).collect();
+    if let Some(cli) = &report.open_cli {
+        warnings.push(format!(
+            "終端機裡的 {cli} 還開著，用的仍是原本的帳號，也可能把舊登入寫回來。請關掉它再重新開啟。"
+        ));
     }
+    Outcome { message, warnings }
 }
 
 // ---- commands ----------------------------------------------------------------

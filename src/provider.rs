@@ -1,8 +1,8 @@
 //! Provider definitions: which artifacts make up a login for each AI CLI,
 //! how to tell which account is logged in, and how to start a fresh login.
 //!
-//! Built-in: Claude Code, the Claude desktop app, Codex, Gemini CLI, Grok,
-//! OpenCode. More can be
+//! Built-in: Claude Code, the Claude desktop app, Codex, Antigravity,
+//! Grok, Grok Bot, OpenCode. More can be
 //! declared (or a built-in overridden) in `<data dir>/providers.toml`.
 
 use crate::artifact::Artifact;
@@ -28,6 +28,10 @@ pub struct Provider {
     /// Set for a desktop app whose login lives in its own files: the app is
     /// quit before those files are replaced and started again afterwards.
     pub app: Option<AppInfo>,
+    /// Command of a CLI that uses the desktop app's login (Antigravity's
+    /// `agy`). It keeps the login in memory and may write it back, so the
+    /// user is told to close it before a switch; aiom does not stop it.
+    pub shared_cli: Option<String>,
     pub artifacts: Vec<Artifact>,
     /// Tried in order; the first that yields a value names the live account.
     /// Used to tell accounts apart, so it must be stable.
@@ -84,12 +88,10 @@ pub enum UsageApi {
     },
     /// Asked of the running Antigravity on this Mac: its language server's
     /// GetUserStatus, reached through the registration it writes in
-    /// `daemon_dir` (port and local CSRF token). Only the account signed in
-    /// to Antigravity right now can be checked.
+    /// `daemon_dir` (port and local CSRF token). When the app is closed, its
+    /// CLI (`shared_cli`) is asked instead. Only the account signed in to
+    /// Antigravity right now can be checked.
     AntigravityLocal { daemon_dir: PathBuf },
-    /// Google Code Assist usage (Gemini CLI), with the token in the first
-    /// of `artifacts` present (keychain or `oauth_creds.json`).
-    GeminiCli { artifacts: Vec<String> },
     /// Grok's billing summary, with the token in `auth.json` (`artifact`).
     Grok { artifact: String },
     /// The weekly usage Grok Bot caches per account in its persistence
@@ -438,6 +440,19 @@ impl Provider {
             .and_then(|app| app.paths.iter().find(|p| p.exists()).cloned())
     }
 
+    /// Where the CLI sharing the app's login is installed, if it is.
+    pub fn shared_cli_path(&self, ctx: &Ctx) -> Option<PathBuf> {
+        crate::util::find_in_path(self.shared_cli.as_deref()?, ctx.var("PATH"))
+    }
+
+    /// Whether the user has that CLI open (aiom's own usage lookup, which
+    /// runs it for a moment, does not count).
+    pub fn shared_cli_running(&self, ctx: &Ctx) -> bool {
+        self.shared_cli.as_deref().is_some_and(|name| {
+            ctx.apps.pids_named(name).into_iter().any(|pid| !crate::usage::is_own_cli(pid))
+        })
+    }
+
     /// Whether the login happens inside the desktop app (there is no CLI
     /// login command), rather than the app merely sharing the CLI's login.
     pub fn login_in_app(&self) -> bool {
@@ -532,6 +547,7 @@ fn claude(ctx: &Ctx) -> Provider {
         login: command(&["claude", "auth", "login"]),
         install: Some("npm install -g @anthropic-ai/claude-code".into()),
         app: None,
+        shared_cli: None,
         artifacts,
         identity,
         // The email `.claude.json` records, while it is still about the
@@ -577,6 +593,7 @@ fn claude_desktop(ctx: &Ctx) -> Provider {
                 ctx.home.join("Applications").join("Claude.app"),
             ],
         }),
+        shared_cli: None,
         artifacts: vec![
             Artifact::json_keys(
                 "config-oauth",
@@ -644,6 +661,7 @@ fn codex(ctx: &Ctx) -> Provider {
         login: command(&["codex", "login"]),
         install: Some("npm install -g @openai/codex".into()),
         app: Some(codex_app(ctx)),
+        shared_cli: None,
         artifacts: vec![Artifact::file("auth.json", auth.clone(), true)],
         identity: vec![
             json_string(&auth, "email"),
@@ -663,7 +681,8 @@ fn codex(ctx: &Ctx) -> Provider {
     }
 }
 
-/// Google Antigravity (desktop app). Its Go backend keeps the Google login
+/// Google Antigravity: the desktop app and its CLI (`agy`), which share one
+/// login. The Go backend of both keeps the Google login
 /// in the keychain item `gemini` / `antigravity` (JSON with the OAuth token
 /// and `id_token_email`, base64 in go-keyring's format). The app also notes
 /// the last login's name in `app_storage.json` and a per-user scope in
@@ -704,6 +723,7 @@ fn antigravity(ctx: &Ctx) -> Provider {
                 ctx.home.join("Applications").join("Antigravity.app"),
             ],
         }),
+        shared_cli: Some("agy".into()),
         artifacts,
         identity: vec![IdentitySource::KeychainJson {
             service: "gemini".into(),
@@ -822,6 +842,7 @@ fn grok_bot(ctx: &Ctx) -> Provider {
                 ctx.home.join("Applications").join("Grok Bot.app"),
             ],
         }),
+        shared_cli: None,
         artifacts: vec![
             Artifact::json_keys("sand-accounts", dir.join("sand-secrets.json"), &["cursor-accounts"], true),
             Artifact::file("account-slot", slot.clone(), false),
@@ -851,50 +872,6 @@ fn grok_bot(ctx: &Ctx) -> Provider {
     }
 }
 
-/// Gemini CLI: OAuth tokens in `oauth_creds.json` (or the keychain on newer
-/// builds), the account list in `google_accounts.json`, an optional API key
-/// in `.env`, and the chosen auth method inside `settings.json`.
-fn gemini(ctx: &Ctx) -> Provider {
-    let base = ctx.dir_from("GEMINI_CLI_HOME", ctx.home.clone());
-    let dir = base.join(".gemini");
-    let accounts = dir.join("google_accounts.json");
-    let mut artifacts = vec![
-        Artifact::file("oauth_creds.json", dir.join("oauth_creds.json"), true),
-        Artifact::file("google_accounts.json", accounts.clone(), false),
-        Artifact::file("env", dir.join(".env"), true),
-        Artifact::json_keys(
-            "settings.json-auth",
-            dir.join("settings.json"),
-            &["security.auth", "selectedAuthType"],
-            false,
-        ),
-    ];
-    if ctx.keychain {
-        artifacts.push(Artifact::keychain(
-            "keychain-oauth",
-            "gemini-cli-oauth",
-            "main-account",
-            true,
-        ));
-    }
-    Provider {
-        id: "gemini".into(),
-        name: "Gemini CLI".into(),
-        binary: Some("gemini".into()),
-        login: command(&["gemini"]),
-        install: Some("npm install -g @google/gemini-cli".into()),
-        app: None,
-        artifacts,
-        identity: vec![json_string(&accounts, "active")],
-        label: Vec::new(),
-        usage: Some(UsageApi::GeminiCli {
-            artifacts: vec!["keychain-oauth".into(), "oauth_creds.json".into()],
-        }),
-        service: None,
-        builtin: true,
-    }
-}
-
 /// xAI Grok CLI: `$GROK_HOME/auth.json`.
 fn grok(ctx: &Ctx) -> Provider {
     let home = ctx.dir_from("GROK_HOME", ctx.home.join(".grok"));
@@ -906,6 +883,7 @@ fn grok(ctx: &Ctx) -> Provider {
         login: command(&["grok", "login"]),
         install: Some("curl -fsSL https://x.ai/cli/install.sh | bash".into()),
         app: None,
+        shared_cli: None,
         artifacts: vec![Artifact::file("auth.json", auth.clone(), true)],
         identity: vec![
             // Current builds key the login by issuer and client:
@@ -979,6 +957,7 @@ fn opencode(ctx: &Ctx) -> Provider {
                 ctx.home.join("Applications").join("OpenCode.app"),
             ],
         }),
+        shared_cli: None,
         artifacts: vec![
             Artifact::sqlite_rows(
                 "db-login",
@@ -1012,7 +991,6 @@ pub fn builtins(ctx: &Ctx) -> Vec<Provider> {
         claude(ctx),
         claude_desktop(ctx),
         codex(ctx),
-        gemini(ctx),
         antigravity(ctx),
         grok(ctx),
         grok_bot(ctx),
@@ -1226,6 +1204,7 @@ fn build_custom(ctx: &Ctx, raw: CustomProvider) -> Result<Provider> {
             paths: app.paths.iter().map(|p| ctx.expand(p)).collect(),
             bundle_id: app.bundle_id,
         }),
+        shared_cli: None,
         artifacts,
         identity,
         label: Vec::new(),
@@ -1417,7 +1396,7 @@ mod tests {
         assert_eq!(find(&providers, "claude-d").unwrap().id, "claude-desktop");
         assert!(find(&providers, "cl").is_err(), "claude and claude-desktop both match");
         assert_eq!(find(&providers, "Codex").unwrap().id, "codex");
-        assert!(find(&providers, "g").is_err(), "gemini and grok both match");
+        assert!(find(&providers, "g").is_err(), "grok and grok-bot both match");
         assert!(find(&providers, "nope").is_err());
     }
 

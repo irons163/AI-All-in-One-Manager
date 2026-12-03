@@ -219,38 +219,53 @@ fn claude_keychain_credentials_are_swapped() {
 #[test]
 fn artifacts_absent_from_an_account_are_removed_on_switch() {
     let (dir, ctx) = setup(false);
-    let gemini = get(&ctx, "gemini");
-    let g = dir.path().join(".gemini");
+    let tool = provider::parse_custom(
+        &ctx,
+        r#"
+        [[provider]]
+        id = "tool"
+        artifact = [
+            { type = "file", path = "~/.tool/oauth_creds.json" },
+            { type = "file", path = "~/.tool/accounts.json", primary = false },
+            { type = "file", path = "~/.tool/.env" },
+            { type = "json-keys", path = "~/.tool/settings.json", keys = ["security.auth"] },
+        ]
+        identity = [{ path = "~/.tool/accounts.json", key = "active" }]
+        "#,
+    )
+    .unwrap()
+    .remove(0);
+    let g = dir.path().join(".tool");
 
     // Account 1: Google login.
     write(&g.join("oauth_creds.json"), &json!({"refresh_token": "r1"}));
-    write(&g.join("google_accounts.json"), &json!({"active": "g@x.io", "old": []}));
+    write(&g.join("accounts.json"), &json!({"active": "g@x.io", "old": []}));
     write(
         &g.join("settings.json"),
         &json!({"ui": {"theme": "dark"}, "security": {"auth": {"selectedType": "oauth-personal"}}}),
     );
-    ops::save(&ctx, &gemini, "google", false, None).unwrap();
+    ops::save(&ctx, &tool, "google", false, None).unwrap();
 
     // Account 2: API key only.
     fs::remove_file(g.join("oauth_creds.json")).unwrap();
-    fs::remove_file(g.join("google_accounts.json")).unwrap();
-    fs::write(g.join(".env"), "GEMINI_API_KEY=k\n").unwrap();
+    fs::remove_file(g.join("accounts.json")).unwrap();
+    fs::write(g.join(".env"), "TOOL_API_KEY=k\n").unwrap();
     write(
         &g.join("settings.json"),
-        &json!({"ui": {"theme": "dark"}, "security": {"auth": {"selectedType": "gemini-api-key"}}}),
+        &json!({"ui": {"theme": "dark"}, "security": {"auth": {"selectedType": "api-key"}}}),
     );
-    ops::save(&ctx, &gemini, "apikey", false, None).unwrap();
+    ops::save(&ctx, &tool, "apikey", false, None).unwrap();
 
-    ops::switch(&ctx, &gemini, "google", false).unwrap();
+    ops::switch(&ctx, &tool, "google", false).unwrap();
     assert!(g.join("oauth_creds.json").is_file());
     assert!(!g.join(".env").exists(), "the API key belongs to the other account");
     let settings = read(&g.join("settings.json"));
     assert_eq!(settings["security"]["auth"]["selectedType"], "oauth-personal");
     assert_eq!(settings["ui"]["theme"], "dark");
 
-    ops::switch(&ctx, &gemini, "apikey", false).unwrap();
+    ops::switch(&ctx, &tool, "apikey", false).unwrap();
     assert!(!g.join("oauth_creds.json").exists());
-    assert_eq!(fs::read_to_string(g.join(".env")).unwrap(), "GEMINI_API_KEY=k\n");
+    assert_eq!(fs::read_to_string(g.join(".env")).unwrap(), "TOOL_API_KEY=k\n");
 }
 
 #[test]
@@ -1029,59 +1044,6 @@ fn antigravity_without_keychain_access_manages_nothing() {
     assert!(!agy.logged_in(&ctx));
 }
 
-/// A fake Google Code Assist server: answers loadCodeAssist then
-/// retrieveUserQuota, and records the bearer tokens it saw.
-fn code_assist_server_with(requests: usize, load: Value) -> (String, std::thread::JoinHandle<Vec<String>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/v1internal", listener.local_addr().unwrap());
-    let handle = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        for stream in listener.incoming().take(requests) {
-            let mut stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut path, mut token, mut len) = (String::new(), String::new(), 0usize);
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                if let Some(rest) = line.strip_prefix("POST ") {
-                    path = rest.split(' ').next().unwrap_or_default().to_string();
-                }
-                let lower = line.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("authorization: bearer ") {
-                    token = v.trim().to_string();
-                }
-                if let Some(v) = lower.strip_prefix("content-length: ") {
-                    len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let json = if path.ends_with(":loadCodeAssist") {
-                load.clone()
-            } else {
-                json!({"buckets": [
-                    {"modelId": "gemini-3-pro", "remainingFraction": 0.8, "resetTime": "2026-12-01T00:00:00Z"},
-                    {"modelId": "gemini-flash", "remainingFraction": 0.0, "resetTime": "2026-11-30T12:00:00Z"},
-                    {"modelId": "no-fraction"}
-                ]})
-            };
-            let body = json.to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            seen.push(format!("{path} {token}"));
-        }
-        seen
-    });
-    (base, handle)
-}
-
 /// A fake Antigravity language server: answers GetUserStatus and
 /// RetrieveUserQuotaSummary (404 when `summary` is None), and records the
 /// method and CSRF token of each request.
@@ -1235,71 +1197,7 @@ fn antigravity_usage_when_the_app_is_closed_or_on_another_account() {
     );
 }
 
-// ---- Gemini CLI and Grok usage ----------------------------------------------
-
-fn gemini_login(home: &Path, email: &str, token: &str, expiry_ms: u64) {
-    write(
-        &home.join(".gemini/oauth_creds.json"),
-        &json!({"access_token": token, "refresh_token": "r", "token_type": "Bearer", "expiry_date": expiry_ms}),
-    );
-    write(&home.join(".gemini/google_accounts.json"), &json!({"active": email, "old": []}));
-}
-
-#[test]
-fn gemini_cli_usage_reads_a_live_token() {
-    use aiom::usage::{self, AccountUsage};
-    let (dir, mut ctx) = setup(false);
-    let (base, server) = code_assist_server_with(
-        2,
-        json!({"cloudaicompanionProject": "proj-9", "currentTier": {"id": "standard-tier", "name": "Gemini Code Assist"}}),
-    );
-    ctx.set_var("AIOM_CODE_ASSIST_URL", &base);
-    let gemini = get(&ctx, "gemini");
-    gemini_login(dir.path(), "me@gmail.com", "gem-token", (aiom::util::now_secs() + 3600) * 1000);
-    ops::save(&ctx, &gemini, "me", false, None).unwrap();
-
-    let reports = usage::accounts(&ctx, &gemini).unwrap().unwrap();
-    let AccountUsage::Ok { usage } = &reports[0].usage else { panic!("{:?}", reports[0]) };
-    assert_eq!(
-        server.join().unwrap(),
-        ["/v1internal:loadCodeAssist gem-token", "/v1internal:retrieveUserQuota gem-token"]
-    );
-    assert_eq!(usage.plan.as_deref(), Some("Gemini Code Assist"));
-    assert_eq!(usage.windows.len(), 2);
-}
-
-#[test]
-fn gemini_cli_usage_explains_an_unsupported_client() {
-    use aiom::usage::{self, AccountUsage};
-    let (dir, mut ctx) = setup(false);
-    let (base, server) = code_assist_server_with(
-        1,
-        json!({"ineligibleTiers": [{"reasonCode": "UNSUPPORTED_CLIENT", "reasonMessage": "Please migrate to Antigravity."}]}),
-    );
-    ctx.set_var("AIOM_CODE_ASSIST_URL", &base);
-    let gemini = get(&ctx, "gemini");
-    gemini_login(dir.path(), "me@gmail.com", "gem-token", (aiom::util::now_secs() + 3600) * 1000);
-    ops::save(&ctx, &gemini, "me", false, None).unwrap();
-
-    let reports = usage::accounts(&ctx, &gemini).unwrap().unwrap();
-    assert_eq!(
-        reports[0].usage,
-        AccountUsage::Unavailable { reason: "Please migrate to Antigravity.".into() }
-    );
-    // The quota is not asked for once Google says there is no tier.
-    assert_eq!(server.join().unwrap(), ["/v1internal:loadCodeAssist gem-token"]);
-}
-
-#[test]
-fn gemini_cli_usage_skips_an_expired_token() {
-    use aiom::usage::{self, AccountUsage};
-    let (dir, ctx) = setup(false);
-    let gemini = get(&ctx, "gemini");
-    gemini_login(dir.path(), "me@gmail.com", "old", 1_000);
-    ops::save(&ctx, &gemini, "me", false, None).unwrap();
-    let reports = usage::accounts(&ctx, &gemini).unwrap().unwrap();
-    assert_eq!(reports[0].usage, AccountUsage::Expired);
-}
+// ---- Grok usage -------------------------------------------------------------
 
 fn grok_login(home: &Path, email: &str, key: &str, expires_at: &str) {
     write(
@@ -1886,6 +1784,74 @@ fn opencode_without_its_cli_stops_the_service_with_the_apps_copy() {
     ops::switch(&ctx, &oc, "alice", false).unwrap();
     assert_eq!(ctx.apps.log(), ["run opencode-cli service stop", "run opencode-cli service start"]);
     assert_eq!(opencode_live_token(home), "tok-a");
+}
+
+/// A stand-in for Antigravity's CLI that answers `usage` with `body`.
+fn fake_agy(home: &Path, ctx: &mut Ctx, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!("#!/bin/sh\n[ \"$*\" = \"usage --output-format json\" ] || exit 2\ncat <<'END'\n{body}\nEND\n");
+    fs::write(bin.join("agy"), script).unwrap();
+    fs::set_permissions(bin.join("agy"), fs::Permissions::from_mode(0o755)).unwrap();
+    ctx.set_var("PATH", &bin.to_string_lossy());
+}
+
+#[test]
+fn antigravity_usage_asks_the_cli_when_the_app_is_closed() {
+    use aiom::usage::{self, AccountUsage};
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = Ctx::for_test(dir.path(), true);
+    let answer = json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.84, "reset_time": "2026-12-08T07:23:07Z"},
+            {"window": "5h", "remaining_fraction": 0.89, "reset_time": "2026-12-03T06:09:48Z"}
+        ]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+        ]}
+    ]}}});
+    fake_agy(dir.path(), &mut ctx, &answer.to_string());
+    let agy = get(&ctx, "antigravity");
+    agy_login(&ctx, "alice");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    agy_login(&ctx, "bob");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let AccountUsage::Ok { usage } = by("bob") else { panic!("{:?}", by("bob")) };
+    let shown: Vec<(u64, u64, bool)> = usage
+        .windows
+        .iter()
+        .map(|w| (w.minutes, w.used_percent.round() as u64, w.resets_at.is_some()))
+        .collect();
+    assert_eq!(shown, [(300, 11, true), (10_080, 16, true), (300, 0, false)]);
+    assert_eq!(by("alice"), AccountUsage::Unavailable { reason: usage::ANTIGRAVITY_NOT_LIVE.into() });
+
+    // Output that is not the expected JSON is an error, not "no limits".
+    fake_agy(dir.path(), &mut ctx, "Please sign in");
+    let reports = usage::accounts(&ctx, &agy).unwrap().unwrap();
+    let bob = reports.iter().find(|r| r.name == "bob").unwrap();
+    assert!(matches!(bob.usage, AccountUsage::Failed { .. }), "{bob:?}");
+}
+
+#[test]
+fn antigravity_switch_reports_an_open_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = Ctx::for_test(dir.path(), true);
+    let agy = get(&ctx, "antigravity");
+    agy_login(&ctx, "alice");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    agy_login(&ctx, "bob");
+    ops::adopt(&ctx, &agy).unwrap().unwrap();
+    assert_eq!(ops::switch(&ctx, &agy, "alice", false).unwrap().open_cli, None);
+
+    let apps = FakeApps::default();
+    apps.cli_pids.borrow_mut().push(4242);
+    ctx.apps = Box::new(apps);
+    assert_eq!(ops::switch(&ctx, &agy, "bob", false).unwrap().open_cli.as_deref(), Some("agy"));
+    assert_eq!(agy_live(&ctx), "bob");
 }
 
 #[test]

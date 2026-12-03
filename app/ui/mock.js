@@ -54,17 +54,20 @@
       install: 'npm install -g @openai/codex', has_backup: false,
     },
     {
-      id: 'gemini', name: 'Gemini CLI', builtin: true, cli: 'gemini', cli_installed: true,
+      id: 'antigravity', name: 'Antigravity', builtin: true, cli: null, cli_installed: true,
+      app: 'Antigravity', app_login: true, app_installed: true, app_running: false, usage: false,
+      shared_cli: 'agy', shared_cli_installed: true, shared_cli_running: true,
       logged_in: true, live_identity: 'stranger@other.example', active: 'main', matches_active: false,
-      accounts: [account('main', 'me@home.example', null, 86400 * 5, true)],
-      artifacts: [
-        { location: '~/.gemini/oauth_creds.json', primary: true, present: true },
-        { location: '~/.gemini/google_accounts.json', primary: false, present: true },
-        { location: '~/.gemini/.env', primary: true, present: false },
-        { location: '~/.gemini/settings.json [security.auth, selectedAuthType]', primary: false, present: true },
+      accounts: [
+        account('main', 'me@home.example', null, 86400 * 5, true),
+        account('second', 'second@home.example', null, 86400 * 2),
       ],
-      login_command: 'gemini',
-      install: 'npm install -g @google/gemini-cli', has_backup: true,
+      artifacts: [
+        { location: 'keychain: gemini (antigravity)', primary: true, present: true },
+        { location: '~/Library/Application Support/Antigravity/credential-user-scope', primary: false, present: true },
+      ],
+      login_command: null,
+      install: null, has_backup: true,
     },
     {
       id: 'grok', name: 'Grok CLI', builtin: true, cli: 'grok', cli_installed: false,

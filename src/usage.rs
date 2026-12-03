@@ -11,6 +11,11 @@ use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Where the Codex CLI refreshes its ChatGPT login, and the public client id
 /// of the open-source Codex CLI it refreshes it as.
@@ -28,9 +33,6 @@ const CLAUDE_CODE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// Anthropic's endpoint Claude Code's `/usage` and the Claude apps use.
 pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-/// Google Code Assist, the backend Antigravity and Gemini CLI share. The
-/// method name is appended, e.g. `:retrieveUserQuota`.
-pub const CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 /// OpenCode's site; the Go allowance is at `/zen/go/v1/usage` and Console
 /// budgets at `<console>/api/policies/current-budgets`.
 pub const OPENCODE_URL: &str = "https://opencode.ai";
@@ -103,9 +105,13 @@ pub struct AccountReport {
 enum Query {
     Codex { token: String, account_id: Option<String> },
     Claude { token: String, plan: Option<String> },
-    CodeAssist { token: String },
     Grok { token: String },
-    AntigravityLocal { daemon_dir: std::path::PathBuf, email: String },
+    AntigravityLocal {
+        daemon_dir: std::path::PathBuf,
+        email: String,
+        /// Antigravity's CLI, asked when the app is closed.
+        cli: Option<std::path::PathBuf>,
+    },
     OpenCode { token: String, org: String, console: String },
     Done(AccountUsage),
 }
@@ -155,6 +161,16 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
             }
         }
     }
+    // Antigravity's CLI does not say whose figures it reports. If the login
+    // was switched meanwhile, they are not this account's.
+    if matches!(api, UsageApi::AntigravityLocal { .. }) {
+        let live = p.live_identity(ctx);
+        for (meta, result) in metas.iter().zip(results.iter_mut()) {
+            if matches!(result, AccountUsage::Ok { .. }) && live != meta.identity {
+                *result = AccountUsage::Unavailable { reason: ANTIGRAVITY_NOT_LIVE.into() };
+            }
+        }
+    }
     Ok(Some(
         metas
             .into_iter()
@@ -172,7 +188,6 @@ pub fn accounts(ctx: &Ctx, p: &Provider) -> Result<Option<Vec<AccountReport>>> {
 struct Endpoints {
     codex: String,
     claude: String,
-    code_assist: String,
     grok: String,
     opencode: Option<String>,
 }
@@ -182,7 +197,6 @@ impl Endpoints {
         Endpoints {
             codex: ctx.var("AIOM_CODEX_USAGE_URL").unwrap_or(CODEX_USAGE_URL).to_string(),
             claude: ctx.var("AIOM_CLAUDE_USAGE_URL").unwrap_or(CLAUDE_USAGE_URL).to_string(),
-            code_assist: ctx.var("AIOM_CODE_ASSIST_URL").unwrap_or(CODE_ASSIST_URL).to_string(),
             grok: ctx.var("AIOM_GROK_BILLING_URL").unwrap_or(GROK_BILLING_URL).to_string(),
             opencode: ctx.var("AIOM_OPENCODE_URL").map(str::to_string),
         }
@@ -193,9 +207,13 @@ impl Endpoints {
             Query::Done(result) => result,
             Query::Codex { token, account_id } => codex(&self.codex, &token, account_id.as_deref()),
             Query::Claude { token, plan } => claude(&self.claude, &token, plan),
-            Query::CodeAssist { token } => code_assist(&self.code_assist, &token),
             Query::Grok { token } => grok(&self.grok, &token),
-            Query::AntigravityLocal { daemon_dir, email } => antigravity_local(&daemon_dir, &email),
+            Query::AntigravityLocal { daemon_dir, email, cli } => match (antigravity_local(&daemon_dir, &email), cli) {
+                (AccountUsage::Unavailable { reason }, Some(cli)) if reason == ANTIGRAVITY_CLOSED => {
+                    antigravity_cli(&cli, CLI_TIMEOUT)
+                }
+                (result, _) => result,
+            },
             Query::OpenCode { token, org, console } => opencode(self.opencode.as_deref(), &token, &org, &console),
         }
     }
@@ -308,18 +326,8 @@ fn prepare(
             Query::AntigravityLocal {
                 daemon_dir: daemon_dir.clone(),
                 email: meta.identity.clone().unwrap_or_default(),
+                cli: p.shared_cli_path(ctx),
             }
-        }
-        UsageApi::GeminiCli { artifacts } => {
-            let present = artifacts.iter().filter(|id| p.artifacts.iter().any(|a| &a.id == *id));
-            for artifact in present {
-                match load(artifact) {
-                    Ok(Some(data)) => return gemini_cli_query(&data, now),
-                    Ok(None) => {}
-                    Err(err) => return failed(format!("{err:#}")),
-                }
-            }
-            no_login()
         }
         UsageApi::GrokBotCache { dir } => match &meta.identity {
             Some(id) => Query::Done(grok_bot_cached(dir, id, now)),
@@ -336,35 +344,6 @@ fn prepare(
             Err(err) => failed(format!("{err:#}")),
         },
     }
-}
-
-/// Gemini CLI's login: `oauth_creds.json` (`access_token`, `expiry_date`
-/// in ms) or its keychain copy (`token.accessToken`, `token.expiresAt`).
-/// Like Antigravity, only an unexpired token is used; the CLI refreshes it
-/// and writes it back while it runs.
-fn gemini_cli_query(creds: &[u8], now: u64) -> Query {
-    let Some(json) = std::str::from_utf8(creds)
-        .ok()
-        .and_then(crate::provider::keychain_text)
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    else {
-        return failed("the saved Gemini login is not valid JSON");
-    };
-    let token = ["/access_token", "/token/accessToken", "/token/access_token"]
-        .iter()
-        .find_map(|p| json.pointer(p).and_then(Value::as_str).filter(|t| !t.is_empty()));
-    let Some(token) = token else {
-        return Query::Done(AccountUsage::Unavailable {
-            reason: "not a Google account login (API key logins have no usage limits to show)".into(),
-        });
-    };
-    let expiry_ms = ["/expiry_date", "/token/expiresAt", "/token/expiry_date"]
-        .iter()
-        .find_map(|p| json.pointer(p).and_then(Value::as_u64));
-    if expiry_ms.is_some_and(|ms| ms <= now * 1000) {
-        return Query::Done(AccountUsage::Expired);
-    }
-    Query::CodeAssist { token: token.to_string() }
 }
 
 /// Grok Bot's own cache of an account's weekly usage, kept per account
@@ -620,7 +599,7 @@ pub fn parse_grok(json: &Value) -> Usage {
 
 pub const ANTIGRAVITY_NOT_LIVE: &str =
     "only the account signed in to Antigravity right now can be checked; switch to it to see its usage";
-pub const ANTIGRAVITY_CLOSED: &str = "open Antigravity to see this account's usage";
+pub const ANTIGRAVITY_CLOSED: &str = "open Antigravity or install its CLI (agy) to see this account's usage";
 pub const ANTIGRAVITY_OTHER: &str = "Antigravity is signed in to another account right now";
 
 /// The registration the running Antigravity writes for local clients:
@@ -681,29 +660,125 @@ fn antigravity_local(dir: &std::path::Path, email: &str) -> AccountUsage {
     result
 }
 
+/// How long `agy usage` may take.
+const CLI_TIMEOUT: Duration = Duration::from_secs(30);
+/// Held while aiom runs Antigravity's CLI, and while the login is swapped.
+static CLI_LOCK: Mutex<()> = Mutex::new(());
+/// Process id of the CLI aiom is running right now; 0 when none.
+static CLI_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Wait until aiom is not running the CLI, and keep it from being run.
+pub fn lock_cli() -> MutexGuard<'static, ()> {
+    CLI_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `pid` is the CLI aiom itself is running for a usage lookup.
+pub fn is_own_cli(pid: u32) -> bool {
+    CLI_PID.load(Ordering::SeqCst) == pid
+}
+
+/// Ask Antigravity's CLI (`agy usage`) for the limits of the signed-in
+/// account. The CLI asks Google itself, with its own login.
+fn antigravity_cli(program: &std::path::Path, timeout: Duration) -> AccountUsage {
+    let failed = |error: String| AccountUsage::Failed { error };
+    let _lock = lock_cli();
+    let child = Command::new(program)
+        .args(["usage", "--output-format", "json"])
+        // Not the caller's folder: the CLI treats it as a workspace.
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(err) => return failed(format!("running {}: {err}", program.display())),
+    };
+    CLI_PID.store(child.id(), Ordering::SeqCst);
+    // The answer is one line. Read just that, in a thread: waiting for the
+    // end of the output could take forever if the CLI leaves a helper behind.
+    let (send, receive) = std::sync::mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(out).read_line(&mut line);
+            let _ = send.send(line);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    let line = receive.recv_timeout(timeout);
+    // It may still be saving a refreshed login: let it exit by itself.
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    CLI_PID.store(0, Ordering::SeqCst);
+    let Ok(line) = line else {
+        return failed(format!("Antigravity's CLI did not answer within {} seconds", timeout.as_secs()));
+    };
+    match serde_json::from_str::<Value>(&line) {
+        Ok(json) => parse_antigravity_cli(&json),
+        Err(_) => failed("Antigravity's CLI did not report usage; run `agy usage` in a terminal to see why".into()),
+    }
+}
+
+/// `agy usage --output-format json`: `{"status": "SUCCESS", "command":
+/// {"data": {"groups": [{"name", "buckets": [{"window", "remaining_fraction",
+/// "reset_time"}]}]}}}`, the same groups as the app's summary.
+pub fn parse_antigravity_cli(json: &Value) -> AccountUsage {
+    let groups = json.pointer("/command/data/groups").and_then(Value::as_array);
+    let windows = quota_groups(groups, "name", "remaining_fraction", "reset_time");
+    if windows.is_empty() {
+        let status = json["status"].as_str().unwrap_or("no status");
+        return AccountUsage::Failed {
+            error: format!("Antigravity's CLI reported no limits ({status}); run `agy usage` in a terminal to see why"),
+        };
+    }
+    AccountUsage::Ok {
+        usage: Usage {
+            plan: None,
+            limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
+            windows,
+            reset_vouchers: None,
+            as_of: None,
+        },
+    }
+}
+
 /// `{"response": {"groups": [{"displayName", "buckets": [{"window": "5h" |
-/// "weekly", "remainingFraction", "resetTime"?}]}]}}`: per group, the
-/// 5-hour window first, then the weekly one.
+/// "weekly", "remainingFraction", "resetTime"?}]}]}}`.
 pub fn parse_antigravity_summary(json: &Value) -> Vec<Window> {
+    let groups = json.pointer("/response/groups").and_then(Value::as_array);
+    quota_groups(groups, "displayName", "remainingFraction", "resetTime")
+}
+
+/// The limits of each model group, given what the fields are called: per
+/// group, the 5-hour window first, then the weekly one.
+fn quota_groups(groups: Option<&Vec<Value>>, name: &str, remaining: &str, reset: &str) -> Vec<Window> {
     let mut windows = Vec::new();
-    for group in json.pointer("/response/groups").and_then(Value::as_array).into_iter().flatten() {
-        let name = group["displayName"].as_str().unwrap_or("models").to_string();
+    for group in groups.into_iter().flatten() {
+        let name = group[name].as_str().unwrap_or("models").to_string();
         let mut buckets: Vec<Window> = group["buckets"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|b| {
-                let fraction = b["remainingFraction"].as_f64()?;
+                let fraction = b[remaining].as_f64()?;
                 let minutes = match b["window"].as_str() {
                     Some("5h") => 300,
                     Some("weekly") => 10_080,
                     Some("daily") => 1_440,
                     _ => 0,
                 };
+                // An untouched limit has no reset time; the CLI writes 1970.
                 Some(Window {
                     minutes,
                     used_percent: ((1.0 - fraction) * 100.0).clamp(0.0, 100.0),
-                    resets_at: b["resetTime"].as_str().and_then(util::parse_utc),
+                    resets_at: b[reset].as_str().and_then(util::parse_utc).filter(|t| *t > 0),
                     scope: Some(name.clone()),
                 })
             })
@@ -769,22 +844,6 @@ pub fn parse_antigravity_status(json: &Value, email: &str) -> AccountUsage {
     }
 }
 
-/// The client description Gemini CLI sends with `loadCodeAssist`.
-fn load_code_assist_body() -> String {
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "DARWIN_ARM64",
-        ("macos", "x86_64") => "DARWIN_AMD64",
-        ("linux", "x86_64") => "LINUX_AMD64",
-        ("linux", "aarch64") => "LINUX_ARM64",
-        ("windows", "x86_64") => "WINDOWS_AMD64",
-        _ => "PLATFORM_UNSPECIFIED",
-    };
-    serde_json::json!({
-        "metadata": {"ideName": "IDE_UNSPECIFIED", "pluginType": "GEMINI", "platform": platform}
-    })
-    .to_string()
-}
-
 /// "HTTP 403: <the service's own message>", the message shortened.
 fn service_error(code: u16, body: &[u8]) -> String {
     let message = serde_json::from_slice::<Value>(body).ok().and_then(|j| {
@@ -800,108 +859,6 @@ fn service_error(code: u16, body: &[u8]) -> String {
             format!("the usage service answered HTTP {code}: {m}")
         }
         None => format!("the usage service answered HTTP {code}"),
-    }
-}
-
-/// Pretty name for a Code Assist model id, e.g. `gemini-3-pro` -> `Gemini 3 Pro`.
-fn model_label(id: &str) -> String {
-    let base = id.rsplit('/').next().unwrap_or(id);
-    base.split(['-', '_'])
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut c = w.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn code_assist(base_url: &str, token: &str) -> AccountUsage {
-    let auth = format!("Bearer {token}");
-    let headers = [
-        ("Authorization", auth.as_str()),
-        ("Content-Type", "application/json"),
-        ("Accept", "application/json"),
-        ("User-Agent", "aiom"),
-    ];
-    // First find the user's project (the quota call needs it) and tier.
-    let loaded = match util::http_post(
-        &format!("{base_url}:loadCodeAssist"),
-        &headers,
-        &load_code_assist_body(),
-        TIMEOUT_SECS,
-    ) {
-        Ok((200, body)) => serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
-        Ok((401, _)) => return AccountUsage::Expired,
-        Ok((code, body)) => {
-            return AccountUsage::Failed { error: format!("finding the project: {}", service_error(code, &body)) }
-        }
-        Err(err) => return AccountUsage::Failed { error: format!("{err:#}") },
-    };
-    let project = match loaded.get("cloudaicompanionProject") {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Object(o)) => o.get("id").and_then(Value::as_str).map(str::to_string),
-        _ => None,
-    };
-    let tier = loaded
-        .pointer("/currentTier/name")
-        .or_else(|| loaded.pointer("/currentTier/id"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    // Not on any tier: Google says why (for example, Gemini CLI's free tier
-    // for individuals has moved to Antigravity). There is no quota to ask.
-    if tier.is_none() && project.is_none() {
-        if let Some(reason) = loaded
-            .pointer("/ineligibleTiers/0/reasonMessage")
-            .and_then(Value::as_str)
-        {
-            return AccountUsage::Unavailable { reason: reason.to_string() };
-        }
-    }
-    let body = match &project {
-        Some(id) => format!("{{\"project\":{}}}", serde_json::Value::String(id.clone())),
-        None => "{}".into(),
-    };
-    match util::http_post(&format!("{base_url}:retrieveUserQuota"), &headers, &body, TIMEOUT_SECS) {
-        Ok((200, body)) => match serde_json::from_slice::<Value>(&body) {
-            Ok(json) => {
-                let mut usage = parse_antigravity(&json);
-                usage.plan = tier;
-                AccountUsage::Ok { usage }
-            }
-            Err(_) => AccountUsage::Failed { error: "the usage service answered with something other than JSON".into() },
-        },
-        Ok((401, _)) => AccountUsage::Expired,
-        Ok((code, body)) => AccountUsage::Failed { error: service_error(code, &body) },
-        Err(err) => AccountUsage::Failed { error: format!("{err:#}") },
-    }
-}
-
-pub fn parse_antigravity(json: &Value) -> Usage {
-    let windows: Vec<Window> = json["buckets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|b| {
-            let fraction = b["remainingFraction"].as_f64()?;
-            let model = b["modelId"].as_str()?;
-            Some(Window {
-                minutes: 0,
-                used_percent: ((1.0 - fraction) * 100.0).clamp(0.0, 100.0),
-                resets_at: b["resetTime"].as_str().and_then(util::parse_utc),
-                scope: Some(model_label(model)),
-            })
-        })
-        .collect();
-    Usage {
-        plan: None,
-        limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
-        windows,
-        reset_vouchers: None,
-        as_of: None,
     }
 }
 

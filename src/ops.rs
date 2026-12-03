@@ -39,6 +39,9 @@ fn with_app_closed<T>(
     relaunch: Relaunch,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<(T, bool)> {
+    // A usage lookup through the app's CLI may be refreshing the login right
+    // now; let it finish, so it cannot write the old login over the new one.
+    let _cli = p.shared_cli.as_ref().map(|_| crate::usage::lock_cli());
     let Some(app) = &p.app else {
         return with_service_stopped(ctx, p, true, f).map(|value| (value, false));
     };
@@ -581,6 +584,9 @@ pub struct SwitchReport {
     pub warnings: Vec<String>,
     /// The provider's desktop app was closed for the switch and started again.
     pub restarted_app: Option<String>,
+    /// The CLI sharing the app's login (`Provider::shared_cli`), if it was
+    /// open during the switch: it still uses the previous account.
+    pub open_cli: Option<String>,
 }
 
 /// Switch the provider's live login to account `name`.
@@ -615,6 +621,9 @@ pub fn switch(ctx: &Ctx, p: &Provider, name: &str, force: bool) -> Result<Switch
     })?;
     if restarted {
         report.restarted_app = p.app.as_ref().map(|app| app.name.clone());
+    }
+    if p.shared_cli_running(ctx) {
+        report.open_cli = p.shared_cli.clone();
     }
     Ok(report)
 }

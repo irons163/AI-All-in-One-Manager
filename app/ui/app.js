@@ -255,7 +255,7 @@ const RELOGIN = 'the saved login can no longer be refreshed; sign in to this acc
 const REASONS = {
   'only the account signed in to Antigravity right now can be checked; switch to it to see its usage':
     '只能查目前在 Antigravity 裡登入的帳號；切換到這個帳號就看得到。',
-  "open Antigravity to see this account's usage": '打開 Antigravity 才查得到這個帳號的額度。',
+  "open Antigravity or install its CLI (agy) to see this account's usage": '打開 Antigravity，或安裝 Antigravity CLI（agy），才查得到這個帳號的額度。',
   'Antigravity is signed in to another account right now': 'Antigravity 目前登入的是另一個帳號。',
   'no saved login': '沒有存檔的登入。',
   'no OpenCode Go subscription and no Console budgets on this workspace': '沒有 OpenCode Go 訂閱，這個工作區也沒有設定 Console 預算。',
@@ -399,7 +399,6 @@ function drawAccounts(p) {
 // Things worth knowing about one provider that the backend cannot tell.
 const PROVIDER_NOTES = {
   claude: '這裡管理的是 Claude Code 命令列工具（claude 指令）的登入。Claude 桌面 App 的帳號請到左側的「Claude Desktop」管理。',
-  gemini: '這裡管理的是 Gemini CLI（gemini 指令）的登入。Antigravity 的帳號請到左側的「Antigravity」管理。',
 };
 
 // Why each unavailable button is unavailable, in the order the buttons appear.
@@ -445,6 +444,12 @@ function drawMain() {
   let cliChip;
   if (p.app_login) {
     cliChip = p.cli_installed ? appChip : `<span class="chip warn">找不到 ${esc(p.app)} App</span>`;
+    // A CLI that uses the app's login (Antigravity's agy).
+    if (p.shared_cli) {
+      cliChip += p.shared_cli_installed
+        ? `<span class="chip ok">CLI（${esc(p.shared_cli)}）${p.shared_cli_running ? '執行中' : '已安裝'}</span>`
+        : `<span class="chip">CLI（${esc(p.shared_cli)}）未安裝</span>`;
+    }
   } else {
     cliChip = p.cli_installed
       ? '<span class="chip ok">CLI 已安裝</span>'
@@ -540,6 +545,8 @@ async function perform(command, args) {
   document.body.style.cursor = 'progress';
   try {
     report(await call(command, args));
+    // Antigravity only reports the signed-in account, which may have changed.
+    if (current()?.shared_cli) delete state.usage[args.provider];
   } catch (error) {
     toast(String(error), 'error');
   } finally {
@@ -554,9 +561,21 @@ function suggestName(p) {
   return NAME_RULE.test(local) ? local : '';
 }
 
+// A CLI sharing the app's login keeps it in memory. AIOM cannot close it
+// without losing work in a terminal, so ask the user to.
+async function confirmCliClosed(p, what) {
+  if (!p.shared_cli_running) return true;
+  return Boolean(await ask({
+    title: `${what}前，請先關閉 ${p.shared_cli}`,
+    body: `終端機裡的 ${p.shared_cli} 正在執行，它和 ${p.app} 共用同一份登入。不關閉的話，它會繼續用原本的帳號，也可能把舊登入寫回來。請先在終端機結束 ${p.shared_cli}，再按「繼續」。`,
+    ok: '繼續',
+  }));
+}
+
 // A desktop app has to be closed while its login is swapped. Say so first,
 // because whatever is going on in it (including this kind of chat) stops.
 async function confirmAppRestart(p, what) {
+  if (!(await confirmCliClosed(p, what))) return false;
   if (!p.app || !p.app_running) return true;
   const sessions = p.id === 'claude-desktop' ? `（包括在 ${p.app} 裡執行的 Claude Code 工作階段）` : '';
   return Boolean(await ask({
@@ -595,6 +614,7 @@ const actions = {
   },
 
   async login(p) {
+    if (!(await confirmCliClosed(p, '登入新帳號'))) return;
     const closes = p.app && p.app_running
       ? `${p.app} 會先關閉，登入完成後重新開啟；${p.app} 裡進行中的對話與工作會被中斷。`
       : '';
@@ -664,6 +684,7 @@ const actions = {
   },
 
   async restore(p) {
+    if (!(await confirmCliClosed(p, '還原登入'))) return;
     const closes = p.app && p.app_running
       ? `會先關閉 ${p.app}，完成後重新開啟；進行中的對話與工作會被中斷。`
       : '';

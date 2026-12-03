@@ -14,7 +14,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 #[command(
     name = "aiom",
     version,
-    about = "All-in-One account manager for AI coding CLIs (Claude, Codex, Gemini, Grok, OpenCode, ...)",
+    about = "All-in-One account manager for AI coding CLIs (Claude, Codex, Antigravity, Grok, OpenCode, ...)",
     after_help = "Typical use:\n  aiom add codex work        save the current Codex login as 'work'\n  aiom login codex personal  log in to a second account and save it\n  aiom use codex work        switch back\n  aiom status                see every provider at a glance"
 )]
 pub struct Cli {
@@ -426,7 +426,7 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
         }
     }
     if !shown && !explicit {
-        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, gemini, grok, grok-bot, opencode).");
+        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, grok, grok-bot, opencode).");
     }
     Ok(())
 }
@@ -458,6 +458,12 @@ fn print_switch(ctx: &Ctx, p: &Provider, report: &SwitchReport, paint: &Paint) {
     }
     if let Some(app) = &report.restarted_app {
         println!("    {app} was closed for the switch and has been started again");
+    }
+    if let Some(cli) = &report.open_cli {
+        eprintln!(
+            "{} {cli} is still open with the previous account and may write its login back; quit it, then check with `aiom status`",
+            paint.yellow("warning:")
+        );
     }
     if !p.login_in_app() {
         let what = p.binary.as_deref().unwrap_or(&p.name);

@@ -2,7 +2,7 @@
 name = "aiom"
 version = "0.1.0"
 edition = "2021"
-description = "All-in-One account manager for AI coding CLIs: Claude, Codex, Gemini, Grok, OpenCode and more"
+description = "All-in-One account manager for AI coding CLIs: Claude, Codex, Antigravity, Grok, OpenCode and more"
 license = "MIT"
 readme = "README.md"
 

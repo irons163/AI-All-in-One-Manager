@@ -1,6 +1,6 @@
 # aiom — AI All-in-One Manager
 
-用 Rust 寫的 AI 程式助理 CLI 帳號管理工具。一個指令管理 **Claude Code、Codex、Gemini CLI、Grok、OpenCode**（以及任何你自行定義的工具）的多個帳號，並在它們之間切換。
+用 Rust 寫的 AI 程式助理 CLI 帳號管理工具。一個指令管理 **Claude Code、Codex、Antigravity、Grok、OpenCode**（以及任何你自行定義的工具）的多個帳號，並在它們之間切換。
 
 各家 CLI 一次只能登入一個帳號。`aiom` 把「目前的登入狀態」存成具名帳號，之後可以隨時換回來，不必重新走一次瀏覽器登入流程。
 
@@ -57,11 +57,12 @@ aiom use claude-desktop work
 
 ### Antigravity（`antigravity`）
 
-Google 的 Antigravity 是另一個 provider，和 Gemini CLI 的登入彼此獨立。做法和 Claude 桌面 App 相同：
+Google 的 Antigravity 桌面 App 和 Antigravity CLI（`agy`）**共用同一份登入**，都由這個 provider 管理。做法和 Claude 桌面 App 相同：
 
 - **切換時會先關閉 Antigravity**，換好登入再自動重新開啟；Antigravity 裡進行中的對話與工作會被中斷，AIOM 會先確認。
 - **登入新帳號**：AIOM 會備份並清掉目前的登入，再重新開啟 Antigravity；在 Antigravity 裡登入另一個 Google 帳號後回到 AIOM，就會自動存成你取的名稱。
 - **管理的內容**：Keychain 的 `gemini` / `antigravity` 項目（Antigravity 的 Google 登入，帳號以其中的信箱辨識），以及 `~/Library/Application Support/Antigravity/` 底下 `app_storage.json` 的上次登入名稱欄位與 `credential-user-scope`。對話、專案與其他設定都不會動。
+- **Antigravity CLI**：切換帳號會一起換掉 `agy` 用的登入。AIOM 不會關閉終端機裡的 `agy`；它開著時，視窗會在切換、登入新帳號與還原前提醒你先結束它（命令列則在切換後警告），因為它會繼續用原本的帳號，也可能把舊登入寫回來。登入新帳號仍在桌面 App 裡進行。
 - 這個 provider 需要 Keychain；設定 `AIOM_NO_KEYCHAIN` 時不會管理任何東西。
 
 ### Grok Bot（`grok-bot`）
@@ -127,7 +128,6 @@ aiom status
 PROVIDER  CLI        LIVE LOGIN     ACTIVE ACCOUNT  SAVED
 claude    installed  me@home.io     personal        2
 codex     installed  work@corp.com  work            2
-gemini    not found  not logged in  -               0
 grok      not found  not logged in  -               0
 opencode  installed  logged in      (not saved)     0
 ```
@@ -161,8 +161,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | `claude-desktop` | Claude 桌面 App 的登入（見上方「Claude 桌面 App」），切換時會關閉並重新開啟 Claude | — |
 | `claude` | macOS：Keychain 的 `Claude Code-credentials`；其他系統：`~/.claude/.credentials.json`。另外加上 `~/.claude.json` 裡的 `oauthAccount` 欄位（檔案其他內容不動）。帳號以登入資料本身記錄的 `accountUuid` 辨識（`.claude.json` 可能落後於新的登入，只有帳號 ID 相符時才採用它的信箱）。`oauthAccount` 這個欄位也會被 Claude Desktop 內建的 Claude Code 改寫成 Desktop 的帳號，所以 AIOM 只在它與該登入是同一帳號時才一起存檔；切換到沒存它的帳號時，保留檔案裡原本的內容 | `CLAUDE_CONFIG_DIR` |
 | `codex` | `~/.codex/auth.json`（Codex App 也用這份，見上方「Codex App」），Codex App 執行中時切換會關閉並重新開啟它 | `CODEX_HOME` |
-| `antigravity` | Antigravity 桌面 App 的登入（見上方「Antigravity」），切換時會關閉並重新開啟 Antigravity | — |
-| `gemini` | `~/.gemini/oauth_creds.json`、`google_accounts.json`、`.env`、`settings.json` 裡的認證方式欄位；macOS 另含 Keychain 的 `gemini-cli-oauth` | `GEMINI_CLI_HOME` |
+| `antigravity` | Antigravity 桌面 App 與 CLI（`agy`）共用的登入（見上方「Antigravity」），切換時會關閉並重新開啟 Antigravity | — |
 | `grok` | `~/.grok/auth.json` | `GROK_HOME` |
 | `grok-bot` | Grok Bot 桌面 App 的登入（見上方「Grok Bot」），切換時會關閉並重新開啟 Grok Bot | — |
 | `opencode` | OpenCode 2.x（CLI 與桌面 App 共用）：`~/.local/share/opencode/opencode.db` 裡的登入資料表（`account`、`control_account`、`credential`、`account_state`），對話與專案等其他資料表不動；切換時會先用 `opencode service stop` 停止背景服務，換好後再 `opencode service start`。1.x 的 `~/.local/share/opencode/auth.json` 也一併管理 | `XDG_DATA_HOME`、`XDG_STATE_HOME` |
@@ -205,16 +204,14 @@ jwt_claim = "email"          # 省略 jwt_claim 則直接取該欄位的字串
 
 ## 使用額度
 
-AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Gemini CLI**、**Grok CLI**、**Grok Bot** 與 **OpenCode**。
+AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Grok CLI**、**Grok Bot** 與 **OpenCode**。
 
 **Codex**：5 小時與每週額度——已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**、各自何時到期（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
 
 **Claude Desktop、Claude Code**：5 小時與每週額度（方案有分模型的每週額度時，也會顯示 Opus、Sonnet 各自的用量）、何時重置、方案（Pro、Max…）。做法和 Claude Code 的 `/usage` 相同：向 `https://api.anthropic.com/api/oauth/usage` 查詢。Claude Desktop 的登入以這台 Mac 鑰匙圈裡的「Claude Safe Storage」加密，AIOM 要先讀出這把金鑰才能解開存檔，所以**第一次查詢時 macOS 可能會詢問 `security` 能否存取「Claude Safe Storage」**，按「允許」即可（按「拒絕」只會讓 Claude 的額度顯示查詢失敗）。
 
 - 視窗：打開「Codex」或「Claude Desktop」頁就會自動查詢，結果保留 5 分鐘；按「已儲存的帳號」右邊的「更新額度」可立即重新查詢。
-**Antigravity**：方案（例如 Pro），以及和 Antigravity 的「View Usage」相同的額度：Gemini 模型、Claude 與 GPT 模型各自的 5 小時與每週限制，含已用百分比與重置時間。這是**問你 Mac 上正在執行的 Antigravity**：透過它寫給本機程式的 `~/.gemini/antigravity/daemon/hub_*.json`（連接埠與本機 CSRF 驗證碼）呼叫它語言服務的 `GetUserStatus` 與 `RetrieveUserQuotaSummary`，完全不連外、也不使用任何 token。所以只查得到 **Antigravity 目前登入的帳號**，而且 Antigravity 要開著；其他存著的帳號切換過去就看得到。（直接向 Google 查詢行不通：它把外部程式當成 Gemini CLI 拒絕，或缺少只有 Antigravity 拿得到的專案 ID。）
-
-**Gemini CLI**：和 Antigravity 同一個 Google 後端，顯示每個模型的剩餘額度與方案；同樣**只在 `oauth_creds.json` 的 token 還沒過期時才查**（Gemini CLI 執行時會更新並寫回）。注意：Google 已停止讓個人帳號透過 Gemini CLI 使用免費方案，這類帳號會直接顯示 Google 的說明（請改用 Antigravity），沒有額度可查。
+**Antigravity**：方案（例如 Pro），以及和 Antigravity 的「View Usage」相同的額度：Gemini 模型、Claude 與 GPT 模型各自的 5 小時與每週限制，含已用百分比與重置時間。這是**問你 Mac 上正在執行的 Antigravity**：透過它寫給本機程式的 `~/.gemini/antigravity/daemon/hub_*.json`（連接埠與本機 CSRF 驗證碼）呼叫它語言服務的 `GetUserStatus` 與 `RetrieveUserQuotaSummary`，完全不連外、也不使用任何 token。Antigravity 沒開、但裝了 Antigravity CLI 時，改為執行 `agy usage --output-format json`，由 CLI 自己向 Google 查詢（必要時它會更新自己的登入）；這時不顯示方案。兩種方式都只查得到 **Antigravity 目前登入的帳號**；其他存著的帳號切換過去就看得到。（直接向 Google 查詢行不通：它把外部程式當成 Gemini CLI 拒絕，或缺少只有 Antigravity 拿得到的專案 ID。）
 
 **Grok CLI**：顯示 Grok `/usage` 的資料，向 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` 查詢。Grok 只回報每週計費週期與按量付費的用量，**不提供 SuperGrok 方案本身用了多少**；有設按量付費上限時顯示已用幾 %，沒設則顯示沒有額度限制。同樣只在登入還沒過期時查（Grok 的登入約 7 天）。
 
@@ -222,7 +219,7 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 
 **OpenCode**：登入 OpenCode Console 的帳號會顯示 **OpenCode Go** 訂閱的滾動、每週、每月額度，以及工作區 **Console 預算**的已花金額與上限（向 `https://opencode.ai/zen/go/v1/usage` 與 `…/console/api/policies/current-budgets` 查詢）。沒有 Go 訂閱也沒設預算時會直接說明。只連接其他服務（例如 Anthropic、OpenAI 的 API key）的 OpenCode 帳號沒有額度可查。同樣只在登入還沒過期時查。
 
-- 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`、`aiom usage gemini`、`aiom usage grok`。
+- 命令列：`aiom usage`，或指定 provider，例如 `aiom usage codex`、`aiom usage claude-desktop`、`aiom usage antigravity`、`aiom usage grok`。
 
 ```text
 codex (Codex)
@@ -260,7 +257,6 @@ Codex 的做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號�
 - **Claude Code + `CLAUDE_CONFIG_DIR`（macOS）**：設定此變數時 Claude Code 可能使用不同名稱的 Keychain 項目，aiom 目前只處理預設的 `Claude Code-credentials`。
 - **Codex**：若在 `config.toml` 設定 `cli_auth_credentials_store = "keyring"`，憑證不在 `auth.json`，目前不支援。
 - **OpenCode 執行中的工作階段**：切換時背景服務會停止並重新啟動，已開著的 `opencode` 視窗可能要重開才會用新帳號。
-- **Gemini CLI**：`settings.json` 若含註解（非純 JSON），aiom 會跳過其中的認證方式欄位並提出警告，不會改動該檔。
 - Keychain 支援僅限 macOS；Linux / Windows 上使用各 CLI 的檔案型憑證。
 - 第一次讀取其他程式建立的 Keychain 項目時，macOS 可能會跳出授權視窗。
 

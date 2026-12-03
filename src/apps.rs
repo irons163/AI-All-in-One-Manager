@@ -14,6 +14,8 @@ pub trait AppRunner {
     fn launch(&self, bundle_id: &str) -> Result<()>;
     /// Whether a process with this id exists.
     fn pid_alive(&self, pid: u32) -> bool;
+    /// Ids of the running processes whose program is called `name`.
+    fn pids_named(&self, name: &str) -> Vec<u32>;
     /// Run a command to completion (e.g. a CLI's "stop the background
     /// service"); fails when it exits with an error.
     fn run(&self, program: &std::path::Path, args: &[String]) -> Result<()>;
@@ -102,6 +104,21 @@ impl AppRunner for MacApps {
             .is_ok_and(|s| s.success())
     }
 
+    fn pids_named(&self, name: &str) -> Vec<u32> {
+        Command::new("pgrep")
+            .args(["-x", name])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|line| line.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn run(&self, program: &std::path::Path, args: &[String]) -> Result<()> {
         let out = Command::new(program)
             .args(args)
@@ -137,6 +154,9 @@ impl AppRunner for NoApps {
     fn pid_alive(&self, _pid: u32) -> bool {
         false
     }
+    fn pids_named(&self, _name: &str) -> Vec<u32> {
+        Vec::new()
+    }
     fn run(&self, _program: &std::path::Path, _args: &[String]) -> Result<()> {
         Ok(())
     }
@@ -152,6 +172,8 @@ pub struct FakeApps {
     /// ends them, "start" brings back the first one.
     pub pids: RefCell<Vec<u32>>,
     stopped: RefCell<Vec<u32>>,
+    /// Processes of a CLI sharing the app's login, whatever its name.
+    pub cli_pids: RefCell<Vec<u32>>,
     /// Simulate a service that does not stop.
     pub refuse_stop: Cell<bool>,
     events: RefCell<Vec<String>>,
@@ -175,6 +197,9 @@ impl AppRunner for FakeApps {
     }
     fn pid_alive(&self, pid: u32) -> bool {
         self.pids.borrow().contains(&pid)
+    }
+    fn pids_named(&self, _name: &str) -> Vec<u32> {
+        self.cli_pids.borrow().clone()
     }
     fn run(&self, program: &std::path::Path, args: &[String]) -> Result<()> {
         let name = program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
