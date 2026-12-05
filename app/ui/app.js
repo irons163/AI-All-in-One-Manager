@@ -21,6 +21,16 @@ function when(seconds) {
   return new Date(seconds * 1000).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+// The time zone a time is shown in (this Mac's), as its UTC offset on that
+// date, e.g. "UTC+8" or "UTC+5:30".
+function zoneOf(seconds) {
+  const offset = -new Date(seconds * 1000).getTimezoneOffset();
+  const sign = offset < 0 ? '-' : '+';
+  const h = Math.floor(Math.abs(offset) / 60);
+  const m = Math.abs(offset) % 60;
+  return `UTC${sign}${h}${m ? `:${String(m).padStart(2, '0')}` : ''}`;
+}
+
 function current() {
   return state.providers.find((p) => p.id === state.selected) || state.providers[0] || null;
 }
@@ -356,7 +366,7 @@ function drawVouchers(p, a, v) {
       return `
         <li class="${soon ? 'soon' : ''}">
           <span class="nth">第 ${i + 1} 張</span>
-          <span>${esc(when(s))} 到期</span>
+          <span>${esc(when(s))}（${esc(zoneOf(s))}）到期</span>
           <span class="left">${s <= now ? '已到期' : `還有 ${esc(timeUntil(s).replace(/後$/, ''))}`}</span>
         </li>`;
     }).join('')
