@@ -198,7 +198,7 @@ function drawLive(p) {
 // is kept for a few minutes instead of being asked on every redraw.
 const USAGE_TTL_MS = 5 * 60 * 1000;
 
-const PLANS = { free: 'Free', plus: 'Plus', pro: 'Pro', max: 'Max', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu' };
+const PLANS = { free: 'Free', plus: 'Plus', pro: 'Pro', max: 'Max', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu', premium: 'Premium' };
 
 function planName(plan) {
   if (!plan) return '';
@@ -342,7 +342,9 @@ function drawUsage(p, a) {
   const chips = plan || out || vouchers || cached ? `<div class="chips">${plan}${out}${vouchers}${cached}</div>` : '';
   const none = p.id === 'grok'
     ? 'Grok 只回報按量付費的用量，不提供 SuperGrok 方案額度；目前沒有設定按量付費上限。'
-    : '沒有回報額度限制';
+    : p.id === 'grok-build'
+      ? '只顯示方案：Grok Build 沒有在本機留下用量數字，向服務查詢需要只有它能產生的簽章。'
+      : '沒有回報額度限制';
   // One grid for all rows, so the name column is as wide as the longest
   // name and the bars line up.
   const limits = windows ? `<div class="limits">${windows}</div>` : `<span class="muted">${esc(none)}</span>`;

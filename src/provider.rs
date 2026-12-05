@@ -100,6 +100,11 @@ pub enum UsageApi {
     /// OpenCode Go allowance and Console budgets, with the OpenCode Console
     /// login found in the saved database rows (`artifact`).
     OpenCode { artifact: String },
+    /// Only the plan Grok Build recorded with its login, in the saved
+    /// `cursorAuth/` rows (`artifact`). How much is used is asked of the
+    /// service with request signatures only the app makes, so it is not
+    /// shown. Offline.
+    GrokBuildPlan { artifact: String },
 }
 
 #[derive(Debug, Clone)]
@@ -925,7 +930,9 @@ fn grok_build(ctx: &Ctx) -> Provider {
             path: db,
             sql: "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'cursorAuth/cachedEmail'".into(),
         }],
-        usage: None,
+        usage: Some(UsageApi::GrokBuildPlan {
+            artifact: "cursor-auth".into(),
+        }),
         service: None,
         builtin: true,
     }

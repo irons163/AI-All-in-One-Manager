@@ -355,7 +355,11 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
                         })
                         .collect();
                     let colour = if usage.limit_reached { Some("31") } else { None };
-                    let mut text = if windows.is_empty() { "no limits reported".into() } else { windows.join("; ") };
+                    let mut text = match (windows.is_empty(), p.usage.as_ref()) {
+                        (true, Some(provider::UsageApi::GrokBuildPlan { .. })) => "plan only; Grok Build does not keep usage figures".into(),
+                        (true, _) => "no limits reported".into(),
+                        (false, _) => windows.join("; "),
+                    };
                     if let Some(at) = usage.as_of {
                         let ago = now.saturating_sub(at);
                         let ago = match ago {
@@ -426,7 +430,7 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
         }
     }
     if !shown && !explicit {
-        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, grok, grok-bot, opencode).");
+        println!("No saved accounts of a provider that reports usage (codex, claude, claude-desktop, antigravity, grok, grok-bot, grok-build, opencode).");
     }
     Ok(())
 }

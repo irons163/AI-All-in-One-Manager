@@ -81,7 +81,7 @@ xAI 的 Grok Build 是 Cursor 編輯器的 xAI 版（沿用 Cursor 的 bundle id
 - **管理的內容**：`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 裡 key 以 `cursorAuth/` 開頭的資料列（登入 token、快取的信箱與方案等）。同一個資料表裡的編輯器設定、專案與對話都不會動。`cursorAuth/` 底下若存了 OpenAI API key，也算在登入裡，會跟著帳號切換。
 - token 在資料庫裡是以這台 Mac 鑰匙圈「Cursor Safe Storage」的金鑰加密，每個帳號都用同一把，所以 AIOM 只搬動資料列、不需要解密。
 - 帳號以 Grok Build 的帳號 ID（`grok|user_…`）辨識，畫面上顯示**信箱**；有 `cursorAuth/refreshToken` 才算已登入。
-- 目前不顯示額度。
+- 額度只顯示**方案**（例如 Premium），見下方「使用額度」。
 
 ### OpenCode 桌面 App（OpenCode.app）
 
@@ -214,7 +214,7 @@ jwt_claim = "email"          # 省略 jwt_claim 則直接取該欄位的字串
 
 ## 使用額度
 
-AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Grok CLI**、**Grok Bot** 與 **OpenCode**。
+AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Desktop**、**Claude Code**、**Antigravity**、**Grok CLI**、**Grok Bot**、**Grok Build**（只有方案）與 **OpenCode**。
 
 **Codex**：5 小時與每週額度——已用百分比、何時重置、方案（Plus、Pro…），以及持有幾張**重置券**、各自何時到期（額度用完時可在 Codex App 裡用來重置額度；「現在可用」表示這個帳號此刻就能用）。用完的帳號會標示「額度已用完」，方便挑還有額度的帳號切換。AIOM 只顯示重置券，不會替你使用。
 
@@ -226,6 +226,8 @@ AIOM 可以顯示每個帳號的使用額度，支援 **Codex**、**Claude Deskt
 **Grok CLI**：顯示 Grok `/usage` 的資料，向 `https://cli-chat-proxy.grok.com/v1/billing?format=credits` 查詢。Grok 只回報每週計費週期與按量付費的用量，**不提供 SuperGrok 方案本身用了多少**；有設按量付費上限時顯示已用幾 %，沒設則顯示沒有額度限制。同樣只在登入還沒過期時查（Grok 的登入約 7 天）。
 
 **Grok Bot**：每週額度已用百分比、何時重置與方案。這是 Grok Bot **自己快取**在磁碟上的數字（每個帳號各一份），AIOM 直接讀取，完全不連網、不使用 token；畫面會標出快取時間，超過 1 小時會標成「可能已過時」，在 Grok Bot 打開用量頁面就會更新。（無法即時查詢：Grok Bot 的用量介面需要它自己的用戶端驗證，AIOM 不冒充它。）沒在 Grok Bot 裡用過的帳號還沒有快取，會顯示說明。
+
+**Grok Build**：只顯示方案（例如 Premium，訂閱不是有效狀態時會一併標出）。方案是 Grok Build 和登入一起存在本機的資料，每個帳號從自己的存檔讀，不連網。Grok Build 沒有在本機留下已用多少的數字，向服務查詢又需要只有 Grok Build 自己能產生的請求簽章，所以 AIOM 不顯示用量。
 
 **OpenCode**：登入 OpenCode Console 的帳號會顯示 **OpenCode Go** 訂閱的滾動、每週、每月額度，以及工作區 **Console 預算**的已花金額與上限（向 `https://opencode.ai/zen/go/v1/usage` 與 `…/console/api/policies/current-budgets` 查詢）。沒有 Go 訂閱也沒設預算時會直接說明。只連接其他服務（例如 Anthropic、OpenAI 的 API key）的 OpenCode 帳號沒有額度可查。同樣只在登入還沒過期時查。
 

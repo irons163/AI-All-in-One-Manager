@@ -1514,6 +1514,36 @@ fn grok_build_switch_swaps_only_the_login_rows() {
 }
 
 #[test]
+fn grok_build_shows_each_accounts_plan() {
+    use aiom::usage::AccountUsage;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let ctx = Ctx::for_test(home, false);
+    let build = get(&ctx, "grok-build");
+    grok_build_login(home, "alice");
+    let db = grok_build_open(home);
+    grok_build_set(&db, "cursorAuth/stripeMembershipType", "premium");
+    grok_build_set(&db, "cursorAuth/stripeSubscriptionStatus", "active");
+    ops::save(&ctx, &build, "alice", false, None).unwrap();
+    grok_build_login(home, "bob");
+    grok_build_set(&db, "cursorAuth/stripeMembershipType", "pro");
+    grok_build_set(&db, "cursorAuth/stripeSubscriptionStatus", "past_due");
+    ops::save(&ctx, &build, "bob", false, None).unwrap();
+    grok_build_login(home, "carol"); // signed in, plan not looked up yet
+    ops::save(&ctx, &build, "carol", false, None).unwrap();
+
+    // Read offline from each account's saved rows, the live one included.
+    let reports = aiom::usage::accounts(&ctx, &build).unwrap().unwrap();
+    let by = |n: &str| reports.iter().find(|r| r.name == n).unwrap().usage.clone();
+    let AccountUsage::Ok { usage: a } = by("alice") else { panic!("{:?}", by("alice")) };
+    assert_eq!(a.plan.as_deref(), Some("premium"));
+    assert!(a.windows.is_empty());
+    let AccountUsage::Ok { usage: b } = by("bob") else { panic!() };
+    assert_eq!(b.plan.as_deref(), Some("pro (past_due)"));
+    assert!(matches!(by("carol"), AccountUsage::Unavailable { .. }));
+}
+
+#[test]
 fn grok_build_without_a_refresh_token_is_signed_out() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();

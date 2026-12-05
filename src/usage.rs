@@ -343,6 +343,41 @@ fn prepare(
             Ok(None) => no_login(),
             Err(err) => failed(format!("{err:#}")),
         },
+        UsageApi::GrokBuildPlan { artifact } => match load(artifact) {
+            Ok(Some(data)) => Query::Done(grok_build_plan(&data)),
+            Ok(None) => no_login(),
+            Err(err) => failed(format!("{err:#}")),
+        },
+    }
+}
+
+/// The plan in Grok Build's saved `cursorAuth/` rows (`{"ItemTable": [{"key":
+/// …, "value": …}, …]}`): the membership type, with the subscription's
+/// state when it is not active. No figures: Grok Build does not keep them.
+pub fn grok_build_plan(rows: &[u8]) -> AccountUsage {
+    let json: Value = serde_json::from_slice(rows).unwrap_or(Value::Null);
+    let get = |key: &str| {
+        json["ItemTable"].as_array()?.iter().find_map(|row| {
+            (row["key"] == key).then(|| row["value"].as_str().map(str::trim).filter(|v| !v.is_empty()))?
+        })
+    };
+    let Some(plan) = get("cursorAuth/stripeMembershipType") else {
+        return AccountUsage::Unavailable {
+            reason: "Grok Build has not recorded this account's plan; open Grok Build with it once".into(),
+        };
+    };
+    let plan = match get("cursorAuth/stripeSubscriptionStatus") {
+        Some(status) if !status.eq_ignore_ascii_case("active") => format!("{plan} ({status})"),
+        _ => plan.to_string(),
+    };
+    AccountUsage::Ok {
+        usage: Usage {
+            plan: Some(plan),
+            windows: Vec::new(),
+            limit_reached: false,
+            reset_vouchers: None,
+            as_of: None,
+        },
     }
 }
 
