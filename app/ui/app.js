@@ -17,8 +17,10 @@ function esc(value) {
   ));
 }
 
+// A date and time in this Mac's time zone, saying which zone it is.
 function when(seconds) {
-  return new Date(seconds * 1000).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' });
+  const text = new Date(seconds * 1000).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' });
+  return `${text}（${zoneOf(seconds)}）`;
 }
 
 // The time zone a time is shown in (this Mac's), as its UTC offset on that
@@ -366,7 +368,7 @@ function drawVouchers(p, a, v) {
       return `
         <li class="${soon ? 'soon' : ''}">
           <span class="nth">第 ${i + 1} 張</span>
-          <span>${esc(when(s))}（${esc(zoneOf(s))}）到期</span>
+          <span>${esc(when(s))}到期</span>
           <span class="left">${s <= now ? '已到期' : `還有 ${esc(timeUntil(s).replace(/後$/, ''))}`}</span>
         </li>`;
     }).join('')
@@ -390,7 +392,7 @@ function usageHeader(p) {
   if (!p.usage || !p.accounts.length) return '';
   const entry = state.usage[p.id];
   const age = entry?.at && !entry.loading
-    ? `<span class="muted">額度查詢於 ${new Date(entry.at).toLocaleTimeString('zh-TW', { timeStyle: 'short' })}</span>`
+    ? `<span class="muted">額度查詢於 ${new Date(entry.at).toLocaleTimeString('zh-TW', { timeStyle: 'short' })}（${zoneOf(entry.at / 1000)}）</span>`
     : '';
   return `
     <span class="section-tools">
