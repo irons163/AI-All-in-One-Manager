@@ -1424,6 +1424,109 @@ fn grok_bot_usage_without_a_cache_says_so() {
     assert!(matches!(reports[0].usage, AccountUsage::Unavailable { .. }));
 }
 
+// ---- Grok Build (xAI's build of the Cursor editor) ---------------------------
+
+const GROK_BUILD_BUNDLE: &str = "com.todesktop.230313mzl4w4u92";
+
+fn grok_build_db(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+}
+
+fn grok_build_open(home: &Path) -> rusqlite::Connection {
+    let path = grok_build_db(home);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+         PRAGMA journal_mode = WAL;",
+    )
+    .unwrap();
+    db
+}
+
+fn grok_build_set(db: &rusqlite::Connection, key: &str, value: &str) {
+    db.execute("INSERT INTO ItemTable VALUES (?1, ?2)", rusqlite::params![key, value]).unwrap();
+}
+
+fn grok_build_get(home: &Path, key: &str) -> Option<String> {
+    grok_build_open(home)
+        .query_row("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?1", [key], |r| r.get(0))
+        .ok()
+}
+
+/// Sign Grok Build in as `who`, the way the editor stores its login.
+fn grok_build_login(home: &Path, who: &str) {
+    let db = grok_build_open(home);
+    db.execute("DELETE FROM ItemTable WHERE key LIKE 'cursorAuth/%'", []).unwrap();
+    let id = format!("grok|user_{who}");
+    grok_build_set(&db, "cursorAuth/accessToken", &format!("cursor-enc:at-{who}"));
+    grok_build_set(&db, "cursorAuth/refreshToken", &format!("cursor-enc:rt-{who}"));
+    grok_build_set(&db, "cursorAuth/cachedEmail", &format!("{who}@x.io"));
+    grok_build_set(&db, "cursorAuth/cachedScopedProfile", &json!({"authId": id, "displayName": who}).to_string());
+    grok_build_set(&db, "cursorAuth/stripeMembershipAuthId", &id);
+    grok_build_set(&db, "cursorAuth/storedServerBackendUrl", "https://api2.cursor.sh");
+    if who == "bob" {
+        grok_build_set(&db, "cursorAuth/openAIKey", "sk-bob");
+    }
+}
+
+#[test]
+fn grok_build_switch_swaps_only_the_login_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut ctx = Ctx::for_test(home, false);
+    let apps = FakeApps::default();
+    apps.running.set(true);
+    ctx.apps = Box::new(apps);
+    let build = get(&ctx, "grok-build");
+    assert!(build.login_in_app());
+    assert!(!build.logged_in(&ctx), "no database yet");
+
+    grok_build_set(&grok_build_open(home), "workbench.colorTheme", "dark");
+    grok_build_login(home, "alice");
+    assert_eq!(build.live_identity(&ctx).as_deref(), Some("grok|user_alice"));
+    assert_eq!(build.live_label(&ctx).as_deref(), Some("alice@x.io"));
+    ops::save(&ctx, &build, "alice", false, None).unwrap();
+    grok_build_login(home, "bob");
+    ops::save(&ctx, &build, "bob", false, None).unwrap();
+    assert!(ctx.apps.log().is_empty(), "saving never closes the app");
+
+    // The editor changes a setting meanwhile.
+    grok_build_set(&grok_build_open(home), "workbench.colorTheme", "light");
+
+    let report = ops::switch(&ctx, &build, "alice", false).unwrap();
+    assert_eq!(ctx.apps.log(), [format!("quit {GROK_BUILD_BUNDLE}"), format!("launch {GROK_BUILD_BUNDLE}")]);
+    assert_eq!(report.restarted_app.as_deref(), Some("Grok Build"));
+    assert_eq!(build.live_identity(&ctx).as_deref(), Some("grok|user_alice"));
+    assert_eq!(grok_build_get(home, "cursorAuth/refreshToken").as_deref(), Some("cursor-enc:rt-alice"));
+    assert_eq!(grok_build_get(home, "cursorAuth/openAIKey"), None, "bob's extra row went with him");
+    assert_eq!(grok_build_get(home, "workbench.colorTheme").as_deref(), Some("light"));
+
+    ops::switch(&ctx, &build, "bob", false).unwrap();
+    assert_eq!(build.live_identity(&ctx).as_deref(), Some("grok|user_bob"));
+    assert_eq!(grok_build_get(home, "cursorAuth/openAIKey").as_deref(), Some("sk-bob"));
+
+    // Signing out for a new account leaves the settings alone.
+    ops::app_logout(&ctx, &build, Some("carol")).unwrap();
+    assert!(!build.logged_in(&ctx));
+    assert_eq!(grok_build_get(home, "cursorAuth/cachedEmail"), None);
+    assert_eq!(grok_build_get(home, "workbench.colorTheme").as_deref(), Some("light"));
+}
+
+#[test]
+fn grok_build_without_a_refresh_token_is_signed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let ctx = Ctx::for_test(home, false);
+    let build = get(&ctx, "grok-build");
+    // What can stay behind after signing out of the editor.
+    let db = grok_build_open(home);
+    grok_build_set(&db, "cursorAuth/storedServerBackendUrl", "https://api2.cursor.sh");
+    grok_build_set(&db, "cursorAuth/cachedSignUpType", "Grok");
+    assert!(!build.logged_in(&ctx));
+    assert_eq!(ops::adopt(&ctx, &build).unwrap().map(|a| a.name), None);
+}
+
 /// Encrypt like Electron's safeStorage on macOS and base64 the result.
 fn safe_storage_encrypt(plain: &[u8], password: &str) -> String {
     use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};

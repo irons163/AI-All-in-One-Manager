@@ -2,7 +2,7 @@
 //! how to tell which account is logged in, and how to start a fresh login.
 //!
 //! Built-in: Claude Code, the Claude desktop app, Codex, Antigravity,
-//! Grok, Grok Bot, OpenCode. More can be
+//! Grok, Grok Bot, Grok Build, OpenCode. More can be
 //! declared (or a built-in overridden) in `<data dir>/providers.toml`.
 
 use crate::artifact::Artifact;
@@ -872,6 +872,65 @@ fn grok_bot(ctx: &Ctx) -> Provider {
     }
 }
 
+/// The account Grok Build is signed in to: the auth id of its cached
+/// profile (`grok|user_…`), else the one its membership was looked up for.
+const GROK_BUILD_IDENTITY_SQL: &str = "SELECT coalesce(
+    (SELECT json_extract(CAST(value AS TEXT), '$.authId') FROM ItemTable
+      WHERE key = 'cursorAuth/cachedScopedProfile'),
+    (SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipAuthId'))";
+
+/// Grok Build (xAI's build of the Cursor editor; it keeps Cursor's bundle
+/// id and data folders). The login is the `cursorAuth/…` rows of the
+/// key-value table in `state.vscdb`, beside every other editor setting,
+/// which stay as they are. The tokens there are encrypted with this Mac's
+/// "Cursor Safe Storage" key, the same for every account. The app is quit
+/// while swapping, and signing in happens in the app.
+fn grok_build(ctx: &Ctx) -> Provider {
+    let db = ctx
+        .home
+        .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+    Provider {
+        id: "grok-build".into(),
+        name: "Grok Build".into(),
+        binary: None,
+        login: None,
+        install: None,
+        app: Some(AppInfo {
+            bundle_id: "com.todesktop.230313mzl4w4u92".into(),
+            name: "Grok Build".into(),
+            paths: vec![
+                PathBuf::from("/Applications/Grok Build.app"),
+                ctx.home.join("Applications").join("Grok Build.app"),
+            ],
+        }),
+        shared_cli: None,
+        artifacts: vec![
+            // Signed in means a refresh token: a few other `cursorAuth/`
+            // rows (the server address, say) can stay after signing out.
+            Artifact::sqlite_prefixed_rows(
+                "refresh-token",
+                db.clone(),
+                "ItemTable",
+                "key",
+                "cursorAuth/refreshToken",
+                true,
+            ),
+            Artifact::sqlite_prefixed_rows("cursor-auth", db.clone(), "ItemTable", "key", "cursorAuth/", false),
+        ],
+        identity: vec![IdentitySource::SqliteText {
+            path: db.clone(),
+            sql: GROK_BUILD_IDENTITY_SQL.into(),
+        }],
+        label: vec![IdentitySource::SqliteText {
+            path: db,
+            sql: "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'cursorAuth/cachedEmail'".into(),
+        }],
+        usage: None,
+        service: None,
+        builtin: true,
+    }
+}
+
 /// xAI Grok CLI: `$GROK_HOME/auth.json`.
 fn grok(ctx: &Ctx) -> Provider {
     let home = ctx.dir_from("GROK_HOME", ctx.home.join(".grok"));
@@ -994,6 +1053,7 @@ pub fn builtins(ctx: &Ctx) -> Vec<Provider> {
         antigravity(ctx),
         grok(ctx),
         grok_bot(ctx),
+        grok_build(ctx),
         opencode(ctx),
     ]
 }

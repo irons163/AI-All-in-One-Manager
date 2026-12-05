@@ -1,6 +1,6 @@
 # aiom — AI All-in-One Manager
 
-用 Rust 寫的 AI 程式助理 CLI 帳號管理工具。一個指令管理 **Claude Code、Codex、Antigravity、Grok、OpenCode**（以及任何你自行定義的工具）的多個帳號，並在它們之間切換。
+用 Rust 寫的 AI 程式助理 CLI 帳號管理工具。一個指令管理 **Claude Code、Codex、Antigravity、Grok（CLI、Grok Bot、Grok Build）、OpenCode**（以及任何你自行定義的工具）的多個帳號，並在它們之間切換。
 
 各家 CLI 一次只能登入一個帳號。`aiom` 把「目前的登入狀態」存成具名帳號，之後可以隨時換回來，不必重新走一次瀏覽器登入流程。
 
@@ -73,6 +73,15 @@ xAI 的 Grok Bot 桌面 App（Anysphere 製作的 Electron App，bundle id `com.
 - **不會動**：`sand-secrets.json` 裡的機器 ID 與本機加密金鑰（這台 Mac 對 Grok Bot 而言一直是同一台裝置），以及各帳號自己的對話與設定。
 - 帳號以 Grok Bot 的帳號 ID（`grok|user_…`）辨識，畫面上顯示**信箱**：信箱在 Grok Bot 以這台 Mac 鑰匙圈「Grok Bot Safe Storage」加密的帳號資料裡，AIOM 在記憶體中解開來讀（未使用中的帳號從存檔讀，只讀不改）。**第一次時 macOS 可能會詢問 `security` 能否存取「Grok Bot Safe Storage」**，按「允許」即可；拒絕的話只是改顯示帳號 ID。
 - Grok Bot 的 Computer Use 服務是獨立程式，切換時不會被關閉。
+
+### Grok Build（`grok-build`）
+
+xAI 的 Grok Build 是 Cursor 編輯器的 xAI 版（沿用 Cursor 的 bundle id `com.todesktop.230313mzl4w4u92` 與資料夾），登入和 Grok CLI、Grok Bot 都彼此獨立。做法和 Grok Bot 相同：切換時先關閉 Grok Build、換好登入再重開；「登入新帳號」在 Grok Build 裡進行。
+
+- **管理的內容**：`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` 裡 key 以 `cursorAuth/` 開頭的資料列（登入 token、快取的信箱與方案等）。同一個資料表裡的編輯器設定、專案與對話都不會動。`cursorAuth/` 底下若存了 OpenAI API key，也算在登入裡，會跟著帳號切換。
+- token 在資料庫裡是以這台 Mac 鑰匙圈「Cursor Safe Storage」的金鑰加密，每個帳號都用同一把，所以 AIOM 只搬動資料列、不需要解密。
+- 帳號以 Grok Build 的帳號 ID（`grok|user_…`）辨識，畫面上顯示**信箱**；有 `cursorAuth/refreshToken` 才算已登入。
+- 目前不顯示額度。
 
 ### OpenCode 桌面 App（OpenCode.app）
 
@@ -164,6 +173,7 @@ provider 名稱可以只打唯一的前綴，例如 `aiom use cl work` 等同 `a
 | `antigravity` | Antigravity 桌面 App 與 CLI（`agy`）共用的登入（見上方「Antigravity」），切換時會關閉並重新開啟 Antigravity | — |
 | `grok` | `~/.grok/auth.json` | `GROK_HOME` |
 | `grok-bot` | Grok Bot 桌面 App 的登入（見上方「Grok Bot」），切換時會關閉並重新開啟 Grok Bot | — |
+| `grok-build` | Grok Build 的登入：`state.vscdb` 裡 `cursorAuth/` 開頭的資料列（見上方「Grok Build」），切換時會關閉並重新開啟 Grok Build | — |
 | `opencode` | OpenCode 2.x（CLI 與桌面 App 共用）：`~/.local/share/opencode/opencode.db` 裡的登入資料表（`account`、`control_account`、`credential`、`account_state`），對話與專案等其他資料表不動；切換時會先用 `opencode service stop` 停止背景服務，換好後再 `opencode service start`。1.x 的 `~/.local/share/opencode/auth.json` 也一併管理 | `XDG_DATA_HOME`、`XDG_STATE_HOME` |
 
 執行 `aiom providers` 可以看到在你的機器上實際解析出的路徑，以及每一項目前是否存在。

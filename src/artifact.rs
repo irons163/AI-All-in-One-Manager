@@ -24,9 +24,14 @@ pub enum Kind {
     Dir { path: PathBuf },
     /// A generic-password item in the OS keychain.
     Keychain { service: String, account: String },
-    /// Every row of some tables of an SQLite database; the rest of the
-    /// database is left alone. The snapshot is JSON of table -> rows.
-    SqliteRows { path: PathBuf, tables: Vec<String> },
+    /// Every row of some tables of an SQLite database (or only those whose
+    /// key starts with a prefix); the rest of the database is left alone.
+    /// The snapshot is JSON of table -> rows.
+    SqliteRows {
+        path: PathBuf,
+        tables: Vec<String>,
+        filter: Option<crate::sqlite_rows::RowFilter>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +91,32 @@ impl Artifact {
             kind: Kind::SqliteRows {
                 path,
                 tables: tables.iter().map(|t| t.to_string()).collect(),
+                filter: None,
+            },
+            primary,
+            belongs_to: Vec::new(),
+            keep_when_absent: false,
+        }
+    }
+
+    /// The rows of `table` whose `column` starts with `prefix`.
+    pub fn sqlite_prefixed_rows(
+        id: &str,
+        path: PathBuf,
+        table: &str,
+        column: &str,
+        prefix: &str,
+        primary: bool,
+    ) -> Self {
+        Artifact {
+            id: id.to_string(),
+            kind: Kind::SqliteRows {
+                path,
+                tables: vec![table.to_string()],
+                filter: Some(crate::sqlite_rows::RowFilter {
+                    column: column.to_string(),
+                    prefix: prefix.to_string(),
+                }),
             },
             primary,
             belongs_to: Vec::new(),
@@ -143,9 +174,16 @@ impl Artifact {
             }
             Kind::Dir { path } => format!("{}/", path.display()),
             Kind::Keychain { service, account } => format!("keychain: {service} ({account})"),
-            Kind::SqliteRows { path, tables } => {
+            Kind::SqliteRows { path, tables, filter: None } => {
                 format!("{} [tables {}]", path.display(), tables.join(", "))
             }
+            Kind::SqliteRows { path, tables, filter: Some(f) } => format!(
+                "{} [{} rows with {} {}…]",
+                path.display(),
+                tables.join(", "),
+                f.column,
+                f.prefix
+            ),
         }
     }
 
@@ -197,7 +235,7 @@ impl Artifact {
                     .map(Some)
                     .with_context(|| format!("reading {}", path.display()))
             }
-            Kind::SqliteRows { path, tables } => crate::sqlite_rows::read(path, tables)
+            Kind::SqliteRows { path, tables, filter } => crate::sqlite_rows::read(path, tables, filter.as_ref())
                 .with_context(|| format!("reading {}", path.display())),
             Kind::Keychain { service, account } => Ok(ctx
                 .secrets
@@ -256,7 +294,7 @@ impl Artifact {
                 None => remove_dir(path)
                     .with_context(|| format!("removing {}", path.display())),
             },
-            Kind::SqliteRows { path, tables } => crate::sqlite_rows::write(path, tables, data)
+            Kind::SqliteRows { path, tables, filter } => crate::sqlite_rows::write(path, tables, filter.as_ref(), data)
                 .with_context(|| format!("writing {}", path.display())),
             Kind::Keychain { service, account } => match data {
                 Some(bytes) => {
