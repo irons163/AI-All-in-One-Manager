@@ -656,6 +656,57 @@ button.small {
   gap: 6px;
 }
 
+details.vouchers summary {
+  width: fit-content;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 999px;
+}
+
+details.vouchers summary::-webkit-details-marker {
+  display: none;
+}
+
+details.vouchers summary .chip::after {
+  content: " ▸";
+}
+
+details.vouchers[open] summary .chip::after {
+  content: " ▾";
+}
+
+details.vouchers ol {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0 0 0 4px;
+  display: grid;
+  grid-template-columns: max-content max-content max-content;
+  gap: 4px 14px;
+}
+
+/* Each voucher's cells sit directly in the shared grid above. */
+details.vouchers li {
+  display: contents;
+}
+
+details.vouchers li.muted {
+  display: block;
+  grid-column: 1 / -1;
+}
+
+details.vouchers .nth,
+details.vouchers .left {
+  color: var(--muted);
+}
+
+details.vouchers li.soon span {
+  color: var(--warn);
+}
+
+details.vouchers p {
+  margin: 6px 0 0 4px;
+}
+
 .usage.note {
   display: flex;
   flex-wrap: wrap;

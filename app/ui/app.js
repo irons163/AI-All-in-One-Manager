@@ -5,7 +5,9 @@ const call = window.__TAURI__
   ? (command, args) => window.__TAURI__.core.invoke(command, args)
   : window.aiomMock; // opened in a plain browser: demo data, nothing is touched
 
-const state = { providers: [], selected: null, busy: false, usage: {} };
+// openVouchers: accounts ("provider/name") whose voucher list is expanded,
+// kept across redraws.
+const state = { providers: [], selected: null, busy: false, usage: {}, openVouchers: new Set() };
 
 const $ = (id) => document.getElementById(id);
 
@@ -315,21 +317,7 @@ function drawUsage(p, a) {
         ${reset}
       </div>`;
   }).join('');
-  const v = u.reset_vouchers;
-  let vouchers = '';
-  if (v && v.available) {
-    const expires = v.expires || [];
-    const date = (s) => new Date(s * 1000).toLocaleDateString('zh-TW', { month: 'numeric', day: 'numeric' });
-    const soon = expires.length && expires[0] - Date.now() / 1000 < 3 * 86400;
-    const first = expires.length
-      ? `・${expires.length > 1 ? '最早 ' : ''}${date(expires[0])} 到期`
-      : '';
-    const usable = v.usable_now ? `・現在可用 ${v.usable_now} 張` : '';
-    const list = expires.map((s) => `${when(s)} 到期`).join('\n');
-    const how = v.usable_now ? '在 Codex App 裡使用重置券，可以重置已用完的額度' : '額度用完時，可以在 Codex App 裡用重置券重置額度';
-    const kind = v.usable_now ? 'ok' : (soon ? 'warn' : '');
-    vouchers = `<span class="chip ${kind}" title="${esc(how + (list ? `\n${list}` : ''))}">重置券 ${v.available} 張${first}${usable}</span>`;
-  }
+  const vouchers = drawVouchers(p, a, u.reset_vouchers);
   // Figures an app cached earlier; past an hour they may be out of date.
   let cached = '';
   if (u.as_of) {
@@ -339,7 +327,7 @@ function drawUsage(p, a) {
       ? `<span class="chip warn" title="${esc(how)}">快取於 ${esc(when(u.as_of))}，可能已過時</span>`
       : `<span class="chip" title="${esc(how)}">快取於 ${esc(when(u.as_of))}</span>`;
   }
-  const chips = plan || out || vouchers || cached ? `<div class="chips">${plan}${out}${vouchers}${cached}</div>` : '';
+  const chips = plan || out || cached ? `<div class="chips">${plan}${out}${cached}</div>` : '';
   const none = p.id === 'grok'
     ? 'Grok 只回報按量付費的用量，不提供 SuperGrok 方案額度；目前沒有設定按量付費上限。'
     : p.id === 'grok-build'
@@ -348,7 +336,44 @@ function drawUsage(p, a) {
   // One grid for all rows, so the name column is as wide as the longest
   // name and the bars line up.
   const limits = windows ? `<div class="limits">${windows}</div>` : `<span class="muted">${esc(none)}</span>`;
-  return `<div class="usage">${chips}${limits}</div>`;
+  return `<div class="usage">${chips}${limits}${vouchers}</div>`;
+}
+
+// Reset vouchers: a chip that expands into one line per voucher, soonest
+// to expire first.
+function drawVouchers(p, a, v) {
+  if (!v || !v.available) return '';
+  const expires = v.expires || [];
+  const now = Date.now() / 1000;
+  const soonSecs = 3 * 86400;
+  const date = (s) => new Date(s * 1000).toLocaleDateString('zh-TW', { month: 'numeric', day: 'numeric' });
+  const first = expires.length ? `・${expires.length > 1 ? '最早 ' : ''}${date(expires[0])} 到期` : '';
+  const usable = v.usable_now ? `・現在可用 ${v.usable_now} 張` : '';
+  const kind = v.usable_now ? 'ok' : (expires.length && expires[0] - now < soonSecs ? 'warn' : '');
+  const items = expires.length
+    ? expires.map((s, i) => {
+      const soon = s - now < soonSecs;
+      return `
+        <li class="${soon ? 'soon' : ''}">
+          <span class="nth">第 ${i + 1} 張</span>
+          <span>${esc(when(s))} 到期</span>
+          <span class="left">${s <= now ? '已到期' : `還有 ${esc(timeUntil(s).replace(/後$/, ''))}`}</span>
+        </li>`;
+    }).join('')
+    : '<li class="muted">無法讀取每張的到期時間。</li>';
+  const extra = expires.length && expires.length < v.available
+    ? `<li class="muted">另外 ${v.available - expires.length} 張的到期時間無法讀取。</li>`
+    : '';
+  const how = v.usable_now
+    ? `有額度已用完，現在可以用 ${v.usable_now} 張。在 Codex App 裡使用重置券，就能重置已用完的額度。`
+    : '額度用完時，可以在 Codex App 裡用重置券重置額度。';
+  const key = `${p.id}/${a.name}`;
+  return `
+    <details class="vouchers" data-key="${esc(key)}"${state.openVouchers.has(key) ? ' open' : ''}>
+      <summary><span class="chip ${kind}">重置券 ${v.available} 張${first}${usable}</span></summary>
+      <ol>${items}${extra}</ol>
+      <p class="muted">${esc(how)}</p>
+    </details>`;
 }
 
 function usageHeader(p) {
@@ -728,6 +753,14 @@ document.addEventListener('click', (event) => {
 });
 
 $('refresh').addEventListener('click', () => refresh());
+
+// Remember which voucher lists are open, so a redraw keeps them open.
+document.addEventListener('toggle', (event) => {
+  const box = event.target;
+  if (!(box instanceof HTMLDetailsElement) || !box.classList.contains('vouchers')) return;
+  if (box.open) state.openVouchers.add(box.dataset.key);
+  else state.openVouchers.delete(box.dataset.key);
+}, true);
 
 // Logins and switches also happen outside the app (in a terminal), so look
 // again whenever the window comes back to the front.
