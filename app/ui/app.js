@@ -563,6 +563,16 @@ function suggestName(p) {
 
 // A CLI sharing the app's login keeps it in memory. AIOM cannot close it
 // without losing work in a terminal, so ask the user to.
+// The overview can be minutes old (agy or the app may have been opened
+// since), so ask what is running right before an action that depends on it.
+async function withRunning(p) {
+  try {
+    return { ...p, ...(await call('running_state', { provider: p.id })) };
+  } catch {
+    return p;
+  }
+}
+
 async function confirmCliClosed(p, what) {
   if (!p.shared_cli_running) return true;
   return Boolean(await ask({
@@ -614,6 +624,7 @@ const actions = {
   },
 
   async login(p) {
+    p = await withRunning(p);
     if (!(await confirmCliClosed(p, '登入新帳號'))) return;
     const closes = p.app && p.app_running
       ? `${p.app} 會先關閉，登入完成後重新開啟；${p.app} 裡進行中的對話與工作會被中斷。`
@@ -643,11 +654,13 @@ const actions = {
   },
 
   async switch(p, { name, force }) {
+    p = await withRunning(p);
     if (!(await confirmAppRestart(p, `切換到「${name}」`))) return;
     await perform('switch_account', { provider: p.id, name, force: Boolean(force) });
   },
 
   async next(p) {
+    p = await withRunning(p);
     if (!(await confirmAppRestart(p, '切換到下一個帳號'))) return;
     await perform('next_account', { provider: p.id });
   },
@@ -684,6 +697,7 @@ const actions = {
   },
 
   async restore(p) {
+    p = await withRunning(p);
     if (!(await confirmCliClosed(p, '還原登入'))) return;
     const closes = p.app && p.app_running
       ? `會先關閉 ${p.app}，完成後重新開啟；進行中的對話與工作會被中斷。`

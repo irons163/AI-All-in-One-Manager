@@ -108,6 +108,11 @@
 
     ui_ready: () => null,
 
+    running_state({ provider }) {
+      const p = find(provider);
+      return { app_running: Boolean(p.app_running), shared_cli_running: Boolean(p.shared_cli_running) };
+    },
+
     save_login({ provider, name, note }) {
       const p = find(provider);
       p.accounts = p.accounts.filter((a) => a.name !== name);

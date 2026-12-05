@@ -223,11 +223,33 @@ fn provider_view(ctx: &Ctx, p: &Provider) -> Result<ProviderView> {
         shared_cli: p.shared_cli.clone(),
         shared_cli_installed: p.shared_cli_path(ctx).is_some(),
         shared_cli_running: p.shared_cli_running(ctx),
-        app_running: p
-            .app
-            .as_ref()
-            .map(|a| ctx.apps.is_running(&a.bundle_id).unwrap_or(false))
-            .unwrap_or(false),
+        app_running: app_running(ctx, p),
+    })
+}
+
+fn app_running(ctx: &Ctx, p: &Provider) -> bool {
+    p.app
+        .as_ref()
+        .is_some_and(|a| ctx.apps.is_running(&a.bundle_id).unwrap_or(false))
+}
+
+/// What is open right now, asked just before an action that closes the app
+/// or swaps its login. The overview may be minutes old: agy or the app could
+/// have been started since, and the warnings must not be skipped then.
+#[derive(Serialize)]
+struct RunningView {
+    app_running: bool,
+    shared_cli_running: bool,
+}
+
+#[tauri::command(async)]
+fn running_state(provider: String) -> Result<RunningView, String> {
+    run(|ctx, providers| {
+        let p = provider::find(providers, &provider)?;
+        Ok(RunningView {
+            app_running: app_running(ctx, p),
+            shared_cli_running: p.shared_cli_running(ctx),
+        })
     })
 }
 
@@ -668,6 +690,7 @@ fn main() {
             rename_account,
             remove_account,
             restore_login,
+            running_state,
             start_login,
             ui_ready,
         ])
