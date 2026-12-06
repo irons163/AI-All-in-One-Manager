@@ -606,6 +606,34 @@ fn run_cli(args: Vec<String>) -> ! {
     std::process::exit(code)
 }
 
+fn main() {
+    // macOS may pass a `-psn_…` process serial number when launching from Finder.
+    let args: Vec<String> = std::env::args()
+        .filter(|a| !a.starts_with("-psn_"))
+        .collect();
+    if args.len() > 1 {
+        run_cli(args);
+    }
+
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            overview,
+            save_login,
+            switch_account,
+            next_account,
+            sync_account,
+            account_usage,
+            rename_account,
+            remove_account,
+            restore_login,
+            running_state,
+            start_login,
+            ui_ready,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to start AIOM");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,32 +696,4 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a 'b' $HOME \"c\"");
     }
-}
-
-fn main() {
-    // macOS may pass a `-psn_…` process serial number when launching from Finder.
-    let args: Vec<String> = std::env::args()
-        .filter(|a| !a.starts_with("-psn_"))
-        .collect();
-    if args.len() > 1 {
-        run_cli(args);
-    }
-
-    tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
-            overview,
-            save_login,
-            switch_account,
-            next_account,
-            sync_account,
-            account_usage,
-            rename_account,
-            remove_account,
-            restore_login,
-            running_state,
-            start_login,
-            ui_ready,
-        ])
-        .run(tauri::generate_context!())
-        .expect("failed to start AIOM");
 }

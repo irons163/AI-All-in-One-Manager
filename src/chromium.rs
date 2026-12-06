@@ -403,7 +403,7 @@ pub mod tests {
             loop {
                 let left = BLOCK - out.len() % BLOCK;
                 if left < 7 {
-                    out.extend(std::iter::repeat(0).take(left));
+                    out.extend(std::iter::repeat_n(0, left));
                     continue;
                 }
                 let take = rest.len().min(left - 7);

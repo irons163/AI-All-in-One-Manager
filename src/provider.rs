@@ -481,16 +481,16 @@ impl Provider {
     }
 }
 
-fn json_string(path: &PathBuf, key: &str) -> IdentitySource {
+fn json_string(path: &Path, key: &str) -> IdentitySource {
     IdentitySource::JsonString {
-        path: path.clone(),
+        path: path.to_path_buf(),
         key: key.to_string(),
     }
 }
 
-fn jwt(path: &PathBuf, key: &str, claim: &str) -> IdentitySource {
+fn jwt(path: &Path, key: &str, claim: &str) -> IdentitySource {
     IdentitySource::JwtClaim {
-        path: path.clone(),
+        path: path.to_path_buf(),
         key: key.to_string(),
         claim: claim.to_string(),
     }
@@ -754,7 +754,9 @@ fn antigravity(ctx: &Ctx) -> Provider {
 fn safe_storage_key_cached(ctx: &Ctx, service: &str, account: &str) -> Option<[u8; 16]> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static KEYS: OnceLock<Mutex<HashMap<(PathBuf, String, String), Option<[u8; 16]>>>> = OnceLock::new();
+    /// (home, keychain service, keychain account) -> key, or None if refused.
+    type Keys = HashMap<(PathBuf, String, String), Option<[u8; 16]>>;
+    static KEYS: OnceLock<Mutex<Keys>> = OnceLock::new();
     let slot = (ctx.home.clone(), service.to_string(), account.to_string());
     let mut keys = KEYS.get_or_init(Default::default).lock().ok()?;
     *keys.entry(slot).or_insert_with(|| {

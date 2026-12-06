@@ -9,7 +9,17 @@
 - **AIOM.app**：macOS 桌面 App（Rust + Tauri），用視窗管理與切換帳號。
 - **`aiom`**：命令列工具，適合寫進腳本或在終端機快速切換。
 
+## 使用前請先了解
+
+- **非官方工具**：AIOM 與 Anthropic、OpenAI、Google、xAI、Cursor 等公司沒有任何關係，也沒有經過它們認可。
+- **依賴未公開的格式與 API**：各工具存放登入的方式，以及查詢額度用的服務，都不是公開文件化的介面。對方一改，相關功能就可能失效，請以各服務自己的畫面為準。
+- **使用規範由你自行負責**：AIOM 只在你自己的電腦上，替你保存與切換**你自己的**帳號登入。在多個帳號之間切換是否符合各服務的使用條款，請自行確認。
+- **資料只留在本機**：除了向各服務自己的伺服器查詢額度之外，AIOM 不會把任何資料送到別處（見「運作方式與安全性」）。
+- **支援平台**：桌面 App 只支援 macOS。命令列工具以 macOS 為主；程式在其他系統會改用各 CLI 的檔案型憑證，但沒有在 Linux、Windows 上測試過。
+
 ## 桌面 App
+
+目前請從原始碼建置。建置出來的 App 只有本機的臨時簽章（ad-hoc），在自己的電腦上可以直接執行；它還沒有 Apple 開發者簽章與公證，所以若把建置好的 App 傳到別台 Mac，macOS 的 Gatekeeper 會擋下來。
 
 需要 Rust 工具鏈（<https://rustup.rs>）與 Xcode Command Line Tools。
 
@@ -282,6 +292,12 @@ Codex 的做法和 Codex CLI 與 Codex App 顯示額度時相同：用該帳號�
 cargo test
 ```
 
+靜態檢查（CI 也會跑，有警告就算失敗）：
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
 桌面 App 的測試：
 
 ```bash
@@ -314,3 +330,7 @@ HOME=/tmp/aiom-sandbox AIOM_NO_KEYCHAIN=1 cargo run -- status
 | `app/ui/` | 桌面 App 的介面（HTML / CSS / JS，無需建置工具） |
 | `scripts/bundle-macos.sh` | 編譯並組出 `dist/AIOM.app` |
 | `scripts/make-icon.py` | 產生 App 圖示 |
+
+## 授權
+
+MIT，見 [LICENSE](LICENSE)。

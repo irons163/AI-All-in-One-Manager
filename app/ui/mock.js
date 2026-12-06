@@ -27,9 +27,9 @@
     {
       id: 'claude-desktop', name: 'Claude Desktop', builtin: true, cli: null, cli_installed: true,
       app: 'Claude', app_login: true, app_installed: true, app_running: true, usage: true,
-      logged_in: true, live_identity: '0e58fc24-9663-4eba-a2f5-04424cd4a921', active: 'main', matches_active: true,
+      logged_in: true, live_identity: '7d1c2b9e-5a4f-4c3d-9e8b-1f2a3b4c5d6e', active: 'main', matches_active: true,
       accounts: [
-        account('main', '0e58fc24-9663-4eba-a2f5-04424cd4a921', '個人', 7200, true),
+        account('main', '7d1c2b9e-5a4f-4c3d-9e8b-1f2a3b4c5d6e', '個人', 7200, true),
         account('team', '7c1d2e3f-1111-4aaa-9bbb-222233334444', '團隊方案', 86400 * 3),
       ],
       artifacts: [
