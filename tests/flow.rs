@@ -21,6 +21,12 @@ fn get(ctx: &Ctx, id: &str) -> Provider {
     provider::find(&all, id).unwrap().clone()
 }
 
+/// Put a stand-in `<name>.app` in the test home's ~/Applications, so steps
+/// that need the desktop app installed do not depend on the machine.
+fn install_app(home: &Path, name: &str) {
+    fs::create_dir_all(home.join("Applications").join(format!("{name}.app"))).unwrap();
+}
+
 fn write(path: &Path, value: &Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
@@ -1006,6 +1012,7 @@ fn antigravity_switch_swaps_the_keychain_login_with_the_app_closed() {
     ctx.apps = Box::new(apps);
     let agy = get(&ctx, "antigravity");
     assert!(agy.login_in_app());
+    install_app(dir.path(), "Antigravity");
 
     agy_login(&ctx, "alice");
     let a = ops::adopt(&ctx, &agy).unwrap().unwrap();
@@ -1370,6 +1377,7 @@ fn grok_bot_switch_swaps_the_login_but_keeps_the_device() {
     ctx.apps = Box::new(apps);
     let bot = get(&ctx, "grok-bot");
     assert!(bot.login_in_app());
+    install_app(home, "Grok Bot");
 
     grok_bot_login(home, "alice", 10.0);
     assert_eq!(bot.live_identity(&ctx).as_deref(), Some("grok|user_alice"));
@@ -1480,6 +1488,7 @@ fn grok_build_switch_swaps_only_the_login_rows() {
     ctx.apps = Box::new(apps);
     let build = get(&ctx, "grok-build");
     assert!(build.login_in_app());
+    install_app(home, "Grok Build");
     assert!(!build.logged_in(&ctx), "no database yet");
 
     grok_build_set(&grok_build_open(home), "workbench.colorTheme", "dark");
