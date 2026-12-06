@@ -85,6 +85,9 @@ pub enum UsageApi {
         artifact: String,
         keychain_service: String,
         keychain_account: String,
+        /// The app's HTTP cache, where its usage page left the account's
+        /// free limit resets (read offline).
+        cache_dir: PathBuf,
     },
     /// Asked of the running Antigravity on this Mac: its language server's
     /// GetUserStatus, reached through the registration it writes in
@@ -623,6 +626,7 @@ fn claude_desktop(ctx: &Ctx) -> Provider {
             artifact: "config-oauth".into(),
             keychain_service: "Claude Safe Storage".into(),
             keychain_account: "Claude Key".into(),
+            cache_dir: dir.join("Cache").join("Cache_Data"),
         }),
         service: None,
         builtin: true,

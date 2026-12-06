@@ -707,6 +707,10 @@ details.vouchers p {
   margin: 6px 0 0 4px;
 }
 
+details.vouchers p.warn {
+  color: var(--warn);
+}
+
 .usage.note {
   display: flex;
   flex-wrap: wrap;

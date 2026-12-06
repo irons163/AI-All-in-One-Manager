@@ -351,40 +351,52 @@ function drawUsage(p, a) {
   return `<div class="usage">${chips}${limits}${vouchers}</div>`;
 }
 
-// Reset vouchers: a chip that expands into one line per voucher, soonest
-// to expire first.
+// Reset vouchers (Codex) and free limit resets (Claude): a chip that expands
+// into one line per voucher, soonest to expire first.
+const VOUCHER_STALE_SECS = 86400;
+
 function drawVouchers(p, a, v) {
   if (!v || !v.available) return '';
+  const claude = p.id === 'claude-desktop';
+  const noun = claude ? '免費重設' : '重置券';
+  const unit = claude ? '次' : '張';
   const expires = v.expires || [];
   const now = Date.now() / 1000;
   const soonSecs = 3 * 86400;
   const date = (s) => new Date(s * 1000).toLocaleDateString('zh-TW', { month: 'numeric', day: 'numeric' });
   const first = expires.length ? `・${expires.length > 1 ? '最早 ' : ''}${date(expires[0])} 到期` : '';
-  const usable = v.usable_now ? `・現在可用 ${v.usable_now} 張` : '';
-  const kind = v.usable_now ? 'ok' : (expires.length && expires[0] - now < soonSecs ? 'warn' : '');
+  const usable = v.usable_now ? `・現在可用 ${v.usable_now} ${unit}` : '';
+  const stale = v.as_of && now - v.as_of > VOUCHER_STALE_SECS;
+  const kind = stale ? '' : v.usable_now ? 'ok' : (expires.length && expires[0] - now < soonSecs ? 'warn' : '');
   const items = expires.length
     ? expires.map((s, i) => {
       const soon = s - now < soonSecs;
       return `
         <li class="${soon ? 'soon' : ''}">
-          <span class="nth">第 ${i + 1} 張</span>
+          <span class="nth">第 ${i + 1} ${unit}</span>
           <span>${esc(when(s))}到期</span>
           <span class="left">${s <= now ? '已到期' : `還有 ${esc(timeUntil(s).replace(/後$/, ''))}`}</span>
         </li>`;
     }).join('')
     : '<li class="muted">無法讀取每張的到期時間。</li>';
   const extra = expires.length && expires.length < v.available
-    ? `<li class="muted">另外 ${v.available - expires.length} 張的到期時間無法讀取。</li>`
+    ? `<li class="muted">另外 ${v.available - expires.length} ${unit}的到期時間無法讀取。</li>`
     : '';
-  const how = v.usable_now
-    ? `有額度已用完，現在可以用 ${v.usable_now} 張。在 Codex App 裡使用重置券，就能重置已用完的額度。`
-    : '額度用完時，可以在 Codex App 裡用重置券重置額度。';
+  const how = claude
+    ? '在 Claude 的「設定 → 用量」按「免費重設」，可以一次重設 5 小時與每週額度。'
+    : v.usable_now
+      ? `有額度已用完，現在可以用 ${v.usable_now} 張。在 Codex App 裡使用重置券，就能重置已用完的額度。`
+      : '額度用完時，可以在 Codex App 裡用重置券重置額度。';
+  const cached = v.as_of
+    ? `<p class="${stale ? 'warn' : 'muted'}">這是 ${esc(p.app || p.name)} 在 ${esc(when(v.as_of))} 顯示的資料${stale ? '，可能已過時' : ''}。在 ${esc(p.app || p.name)} 打開「設定 → 用量」頁面就會更新。</p>`
+    : '';
   const key = `${p.id}/${a.name}`;
   return `
     <details class="vouchers" data-key="${esc(key)}"${state.openVouchers.has(key) ? ' open' : ''}>
-      <summary><span class="chip ${kind}">重置券 ${v.available} 張${first}${usable}</span></summary>
+      <summary><span class="chip ${kind}">${noun} ${v.available} ${unit}${first}${usable}${stale ? '・可能已過時' : ''}</span></summary>
       <ol>${items}${extra}</ol>
       <p class="muted">${esc(how)}</p>
+      ${cached}
     </details>`;
 }
 

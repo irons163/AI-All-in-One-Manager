@@ -77,6 +77,10 @@ pub struct Vouchers {
     /// When each available voucher expires (Unix seconds), soonest first.
     /// Empty if the list of vouchers could not be read.
     pub expires: Vec<u64>,
+    /// When an app cached these (Unix seconds), for vouchers read from its
+    /// cache rather than asked from the service just now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -104,7 +108,8 @@ pub struct AccountReport {
 /// parallel without the context.
 enum Query {
     Codex { token: String, account_id: Option<String> },
-    Claude { token: String, plan: Option<String> },
+    /// `resets`: free limit resets found in the app's cache, if any.
+    Claude { token: String, plan: Option<String>, resets: Option<Vouchers> },
     Grok { token: String },
     AntigravityLocal {
         daemon_dir: std::path::PathBuf,
@@ -206,7 +211,13 @@ impl Endpoints {
         match query {
             Query::Done(result) => result,
             Query::Codex { token, account_id } => codex(&self.codex, &token, account_id.as_deref()),
-            Query::Claude { token, plan } => claude(&self.claude, &token, plan),
+            Query::Claude { token, plan, resets } => {
+                let mut result = claude(&self.claude, &token, plan);
+                if let AccountUsage::Ok { usage } = &mut result {
+                    usage.reset_vouchers = resets;
+                }
+                result
+            }
             Query::Grok { token } => grok(&self.grok, &token),
             Query::AntigravityLocal { daemon_dir, email, cli } => match (antigravity_local(&daemon_dir, &email), cli) {
                 (AccountUsage::Unavailable { reason }, Some(cli)) if reason == ANTIGRAVITY_CLOSED => {
@@ -303,6 +314,7 @@ fn prepare(
             artifact,
             keychain_service,
             keychain_account,
+            cache_dir,
         } => {
             let data = match load(artifact) {
                 Ok(Some(data)) => data,
@@ -311,7 +323,7 @@ fn prepare(
             };
             let key = key.get_or_insert_with(|| safe_storage_key(ctx, keychain_service, keychain_account));
             match key {
-                Ok(key) => claude_desktop_query(&data, key, now),
+                Ok(key) => claude_desktop_query(&data, key, now, Some(cache_dir)),
                 Err(err) => failed(err.clone()),
             }
         }
@@ -925,7 +937,7 @@ pub fn safe_storage_decrypt(blob: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
 /// Pick a token from Claude Desktop's token cache: one that may read the
 /// profile (the usage endpoint needs it) and has not expired, the
 /// longest-lived first.
-fn claude_desktop_query(snapshot: &[u8], key: &[u8; 16], now: u64) -> Query {
+fn claude_desktop_query(snapshot: &[u8], key: &[u8; 16], now: u64, cache_dir: Option<&std::path::Path>) -> Query {
     let Ok(Value::Object(stored)) = serde_json::from_slice::<Value>(snapshot) else {
         return failed("the saved Claude login is not valid JSON");
     };
@@ -949,6 +961,7 @@ fn claude_desktop_query(snapshot: &[u8], key: &[u8; 16], now: u64) -> Query {
                 entry["expiresAt"].as_u64().unwrap_or(u64::MAX),
                 token.to_string(),
                 entry["subscriptionType"].as_str().map(str::to_string),
+                desktop_org(&scopes),
             ));
         }
     }
@@ -958,9 +971,65 @@ fn claude_desktop_query(snapshot: &[u8], key: &[u8; 16], now: u64) -> Query {
     candidates.retain(|c| c.1 > now * 1000);
     candidates.sort_by_key(|c| std::cmp::Reverse((c.0, c.1)));
     match candidates.into_iter().next() {
-        Some((_, _, token, plan)) => Query::Claude { token, plan },
+        Some((_, _, token, plan, org)) => {
+            let resets = cache_dir.zip(org).and_then(|(dir, org)| claude_desktop_resets(dir, &org, now));
+            Query::Claude { token, plan, resets }
+        }
         None => Query::Done(AccountUsage::Expired),
     }
+}
+
+/// The organization of a Claude Desktop token cache entry, whose key reads
+/// `acct:<account>|<client>:<organization>:<API>:<scopes>`.
+fn desktop_org(key: &str) -> Option<String> {
+    let org = key.split_once('|')?.1.split(':').nth(1)?.trim();
+    (!org.is_empty() && org.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).then(|| org.to_string())
+}
+
+/// The free limit resets of `org` that Claude Desktop last showed: its usage
+/// page asks claude.ai for them (`cedar_ember`), and the HTTP cache keeps
+/// the answer. The OAuth usage endpoint does not give them out, so the
+/// cache is the only offline place to read them; the figures are as of the
+/// last time that page was open.
+fn claude_desktop_resets(cache_dir: &std::path::Path, org: &str, now: u64) -> Option<Vouchers> {
+    let path = format!("/api/organizations/{org}/usage?");
+    let cached = crate::chromium::newest_cached_response(cache_dir, |url| {
+        url.contains(&path) && url.contains("cedar_ember=1")
+    })?;
+    let json: Value = serde_json::from_slice(&cached.body).ok()?;
+    parse_claude_resets(&json, cached.written_at, now)
+}
+
+/// Free limit resets in a claude.ai usage answer (`cedar_ember.grants`):
+/// each grant holds `resets_left` resets usable until `ends_at`. Grants
+/// that ran out or ended are left out. `None` when the account has none
+/// to offer (not eligible, or no grants listed).
+pub fn parse_claude_resets(json: &Value, cached_at: u64, now: u64) -> Option<Vouchers> {
+    let ember = json.get("cedar_ember").filter(|e| e.is_object())?;
+    if ember["eligible"] == false {
+        return None;
+    }
+    let grants = ember["grants"].as_array()?;
+    let mut expires = Vec::new();
+    let mut usable_now = 0;
+    for grant in grants {
+        let left = grant["resets_left"].as_u64().unwrap_or(0);
+        let Some(ends) = grant["ends_at"].as_str().and_then(util::parse_utc) else { continue };
+        if left == 0 || ends <= now {
+            continue;
+        }
+        if grant["usable_now"] == true && grant["paused"] != true {
+            usable_now += left;
+        }
+        expires.extend(std::iter::repeat_n(ends, left as usize));
+    }
+    expires.sort_unstable();
+    Some(Vouchers {
+        available: expires.len() as u64,
+        usable_now,
+        expires,
+        as_of: Some(cached_at),
+    })
 }
 
 /// Claude Code's credentials: `{"claudeAiOauth": {"accessToken", "expiresAt" (ms), "subscriptionType"}}`.
@@ -1058,6 +1127,7 @@ fn claude_code_query(credentials: &[u8], now: u64) -> Query {
     Query::Claude {
         token: token.to_string(),
         plan: oauth["subscriptionType"].as_str().map(str::to_string),
+        resets: None,
     }
 }
 
@@ -1262,6 +1332,7 @@ pub fn parse_codex(json: &Value) -> Usage {
             available,
             usable_now: credits["applicable_available_count"].as_u64().unwrap_or(0),
             expires: Vec::new(),
+            as_of: None,
         }),
         as_of: None,
     }
@@ -1326,7 +1397,7 @@ mod tests {
         }));
         assert_eq!(
             usage.reset_vouchers,
-            Some(Vouchers { available: 3, usable_now: 1, expires: Vec::new() })
+            Some(Vouchers { available: 3, usable_now: 1, expires: Vec::new(), as_of: None })
         );
         assert_eq!(usage.plan.as_deref(), Some("plus"));
         assert!(usage.limit_reached);
@@ -1417,22 +1488,56 @@ mod tests {
             "acct:a|o:c:https://api.anthropic.com:user:inference user:profile": {"token": "good", "expiresAt": 5_000_000, "subscriptionType": "max"}
         });
         let snapshot = json!({"oauth:tokenCacheV2": encrypt(cache.to_string().as_bytes(), &key)}).to_string();
-        match claude_desktop_query(snapshot.as_bytes(), &key, 2) {
-            Query::Claude { token, plan } => {
+        match claude_desktop_query(snapshot.as_bytes(), &key, 2, None) {
+            Query::Claude { token, plan, .. } => {
                 assert_eq!(token, "good");
                 assert_eq!(plan.as_deref(), Some("max"));
             }
             _ => panic!("expected a query"),
         }
         assert!(matches!(
-            claude_desktop_query(snapshot.as_bytes(), &key, 10_000),
+            claude_desktop_query(snapshot.as_bytes(), &key, 10_000, None),
             Query::Done(AccountUsage::Expired)
         ));
         let other = safe_storage_key_from(b"another mac");
         assert!(matches!(
-            claude_desktop_query(snapshot.as_bytes(), &other, 2),
+            claude_desktop_query(snapshot.as_bytes(), &other, 2, None),
             Query::Done(AccountUsage::Failed { .. })
         ));
+    }
+
+    #[test]
+    fn desktop_token_keys_name_the_organization() {
+        let key = "acct:11111111-aaaa-bbbb-cccc-000000000001|22222222-aaaa-bbbb-cccc-000000000002:33333333-aaaa-bbbb-cccc-000000000003:https://api.anthropic.com:user:inference user:profile";
+        assert_eq!(desktop_org(key).as_deref(), Some("33333333-aaaa-bbbb-cccc-000000000003"));
+        assert_eq!(desktop_org("acct:a|o:c:https://api.anthropic.com:user:profile").as_deref(), Some("c"));
+        assert_eq!(desktop_org("no organization here"), None);
+        assert_eq!(desktop_org("acct:a|client:https://x"), None, "not an id");
+    }
+
+    #[test]
+    fn claude_free_resets() {
+        let at = |s: &str| util::parse_utc(s).unwrap();
+        let json = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"id": "full-reset-2611", "resets_left": 1, "ends_at": "2026-12-10T22:00:00+00:00", "usable_now": true, "paused": false},
+            {"id": "spent", "resets_left": 0, "ends_at": "2026-12-20T00:00:00+00:00", "usable_now": true},
+            {"id": "two", "resets_left": 2, "ends_at": "2026-12-01T00:00:00+00:00", "usable_now": false},
+            {"id": "over", "resets_left": 1, "ends_at": "2026-11-01T00:00:00+00:00", "usable_now": true}
+        ]}});
+        let now = at("2026-11-20T00:00:00Z");
+        let v = parse_claude_resets(&json, 42, now).unwrap();
+        assert_eq!(v.available, 3);
+        assert_eq!(v.usable_now, 1);
+        assert_eq!(v.expires, [at("2026-12-01T00:00:00Z"), at("2026-12-01T00:00:00Z"), at("2026-12-10T22:00:00Z")]);
+        assert_eq!(v.as_of, Some(42));
+        // A paused grant counts, but cannot be used now.
+        let paused = json!({"cedar_ember": {"eligible": true, "grants": [
+            {"resets_left": 1, "ends_at": "2026-12-10T22:00:00Z", "usable_now": true, "paused": true}]}});
+        assert_eq!(parse_claude_resets(&paused, 0, now).unwrap().usable_now, 0);
+        // What the OAuth endpoint answers, and answers without the field.
+        let surface = json!({"cedar_ember": {"eligible": false, "ineligible_reason": "surface", "grants": []}});
+        assert_eq!(parse_claude_resets(&surface, 0, now), None);
+        assert_eq!(parse_claude_resets(&json!({"cedar_ember": null}), 0, now), None);
     }
 
     #[test]

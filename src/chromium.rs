@@ -1,7 +1,8 @@
-//! Just enough of Chromium's on-disk formats to *read* an IndexedDB folder:
-//! LevelDB log files and tables, Snappy compression, and Blink's compressed
-//! IndexedDB values. Used only to find a cached account email for display;
-//! nothing here ever writes, and any data it cannot make sense of is skipped.
+//! Just enough of Chromium's on-disk formats to *read* an IndexedDB folder
+//! (LevelDB log files and tables, Snappy compression, and Blink's compressed
+//! IndexedDB values) and the HTTP cache (simple cache entries, zstd bodies).
+//! Used only to read what an app cached for display; nothing here ever
+//! writes, and any data it cannot make sense of is skipped.
 
 use std::fs;
 use std::path::Path;
@@ -241,6 +242,88 @@ pub fn readable_parts_of(name: &str, bytes: Vec<u8>) -> Vec<Vec<u8>> {
     parts
 }
 
+// ---- the HTTP cache (simple cache backend) ----------------------------------
+
+/// Start of an entry file of Chromium's "simple" disk cache.
+const SIMPLE_ENTRY_MAGIC: u64 = 0xfcfb_6d1b_a772_5c30;
+/// Ends each stream of an entry file.
+const SIMPLE_EOF_MAGIC: u64 = 0xf4fa_6f45_970d_41d8;
+/// Start of a zstd frame.
+const ZSTD_MAGIC: &[u8] = b"\x28\xb5\x2f\xfd";
+
+/// A response the app's HTTP cache kept: the URL it was asked for, when it
+/// was written (Unix seconds) and its body, decompressed.
+#[derive(Debug, Clone)]
+pub struct CachedResponse {
+    pub url: String,
+    pub written_at: u64,
+    pub body: Vec<u8>,
+}
+
+/// The newest cached response whose URL passes `wanted`, from a Chromium
+/// `Cache_Data` folder. Only zstd-compressed and uncompressed bodies are
+/// read; anything else is skipped.
+pub fn newest_cached_response(dir: &Path, wanted: impl Fn(&str) -> bool) -> Option<CachedResponse> {
+    let mut best: Option<CachedResponse> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with("_0") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > MAX_FILE {
+            continue;
+        }
+        let written_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        if best.as_ref().is_some_and(|b| b.written_at >= written_at) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else { continue };
+        let Some((url, body)) = cache_entry(&bytes) else { continue };
+        if !wanted(&url) {
+            continue;
+        }
+        let Some(body) = decode_body(body) else { continue };
+        best = Some(CachedResponse { url, written_at, body });
+    }
+    best
+}
+
+/// The URL and raw body of an entry file: a header (magic, version, key
+/// length, key hash, padding), the key, then the body up to its EOF record.
+/// The key may carry a partition prefix before the URL.
+fn cache_entry(bytes: &[u8]) -> Option<(String, &[u8])> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?) != SIMPLE_ENTRY_MAGIC {
+        return None;
+    }
+    let key_len = usize::try_from(u32_at(12)?).ok()?;
+    let key = std::str::from_utf8(bytes.get(24..24 + key_len)?).ok()?;
+    let url = key.rsplit(' ').next()?.trim_start_matches("1/0/").to_string();
+    let rest = bytes.get(24 + key_len..)?;
+    let end = find_bytes(rest, &SIMPLE_EOF_MAGIC.to_le_bytes())?;
+    Some((url, &rest[..end]))
+}
+
+fn decode_body(body: &[u8]) -> Option<Vec<u8>> {
+    if body.starts_with(ZSTD_MAGIC) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        ruzstd::decoding::StreamingDecoder::new(body)
+            .ok()?
+            .take(MAX_OUTPUT as u64 + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        return (out.len() <= MAX_OUTPUT).then_some(out);
+    }
+    let first = body.iter().find(|b| !b.is_ascii_whitespace())?;
+    matches!(first, b'{' | b'[').then(|| body.to_vec())
+}
+
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -425,5 +508,47 @@ pub mod tests {
             assert!(find_bytes(&payload, b"the cached VALUE").is_some(), "compress={compress}");
         }
         assert_eq!(table_payload(b"not a table at all, far too short"), None);
+    }
+
+    /// A simple cache entry file as Chromium writes it: header, key, body,
+    /// EOF record, then the headers stream (not read here).
+    fn entry_file(key: &str, body: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend(SIMPLE_ENTRY_MAGIC.to_le_bytes());
+        f.extend(5u32.to_le_bytes());
+        f.extend((key.len() as u32).to_le_bytes());
+        f.extend([0u8; 8]);
+        f.extend(key.as_bytes());
+        f.extend(body);
+        f.extend(SIMPLE_EOF_MAGIC.to_le_bytes());
+        f.extend([0u8; 12]);
+        f.extend(b"HTTP/1.1 200\0content-encoding: zstd\0");
+        f
+    }
+
+    #[test]
+    fn reads_the_newest_matching_cached_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = br#"{"cedar_ember": {"grants": []}}"#;
+        let zstd = ruzstd::encoding::compress_to_vec(&json[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let url = "https://claude.ai/api/organizations/o1/usage?cedar_ember=1";
+        let write = |name: &str, key: &str, body: &[u8], age: u64| {
+            let path = dir.path().join(name);
+            fs::write(&path, entry_file(key, body)).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        };
+        write("aa_0", &format!("1/0/_dk_https://claude.ai https://claude.ai {url}"), &zstd, 10);
+        write("bb_0", &format!("1/0/{url}"), br#"{"old": true}"#, 1000);
+        write("cc_0", "1/0/https://claude.ai/api/other", br#"{"other": true}"#, 1);
+        write("dd_1", &format!("1/0/{url}"), b"not an entry file", 0);
+
+        let found = newest_cached_response(dir.path(), |u| u.contains("cedar_ember=1")).unwrap();
+        assert_eq!(found.url, url, "the partition prefix is dropped");
+        assert_eq!(found.body, json, "zstd body decompressed");
+        assert!(newest_cached_response(dir.path(), |u| u.contains("nothing")).is_none());
+        // An undecodable body (say, brotli) is skipped, not returned raw.
+        write("ee_0", &format!("1/0/{url}"), b"\x1b\x00binary", 0);
+        assert_eq!(newest_cached_response(dir.path(), |u| u.contains("cedar_ember=1")).unwrap().body, json);
     }
 }

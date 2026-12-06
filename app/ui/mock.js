@@ -170,7 +170,9 @@
         return p.accounts.map((a, i) => ({
           name: a.name, active: a.active, state: 'ok',
           usage: {
-            plan: i ? 'max' : 'pro', limit_reached: false, reset_vouchers: null,
+            plan: i ? 'max' : 'pro', limit_reached: false,
+            // Free resets as Claude Desktop last showed them (one stale).
+            reset_vouchers: { available: 1, usable_now: 1, expires: [now + 5 * 86400], as_of: now - (i ? 14 * 86400 : 1800) },
             windows: [
               { minutes: 300, used_percent: 52, resets_at: now + 2 * hour },
               { minutes: 10080, used_percent: 36, resets_at: now + 45 * 60 },

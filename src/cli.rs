@@ -390,10 +390,15 @@ fn cmd_usage(ctx: &Ctx, providers: &[&Provider], paint: &Paint, explicit: bool) 
                             }
                             if v.usable_now > 0 {
                                 text.push_str(&format!(" ({} usable now)", v.usable_now));
-                                (text, Some("32"))
-                            } else {
-                                (text, None)
                             }
+                            if let Some(at) = v.as_of {
+                                text.push_str(&format!(
+                                    "; as {} last showed them {} ago",
+                                    p.app.as_ref().map_or(p.name.as_str(), |a| a.name.as_str()),
+                                    time_until(now + now.saturating_sub(at), now).trim_start_matches("in ")
+                                ));
+                            }
+                            (text, (v.usable_now > 0).then_some("32"))
                         }
                         Some(_) => ("0".into(), None),
                         None => ("-".into(), None),
